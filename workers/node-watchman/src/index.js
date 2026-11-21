@@ -19,6 +19,13 @@ const OWNER = "iamoxyg3nnn-cloud";
 
 // ===== Per-repo configuration ================================================
 const REPO_CONFIGS = [
+  // Node fleet (1..5) — Go DVR recorders
+  { repo: "node-1",   workflow: "secure-rdp.yml", branch: "main", graceMs: 20 * 60 * 1000, throttleMax: 8 },
+  { repo: "node-2",   workflow: "secure-rdp.yml", branch: "main", graceMs: 20 * 60 * 1000, throttleMax: 8 },
+  { repo: "node-3",   workflow: "secure-rdp.yml", branch: "main", graceMs: 20 * 60 * 1000, throttleMax: 8 },
+  { repo: "node-4",   workflow: "secure-rdp.yml", branch: "main", graceMs: 20 * 60 * 1000, throttleMax: 8 },
+  { repo: "node-5",   workflow: "secure-rdp.yml", branch: "main", graceMs: 20 * 60 * 1000, throttleMax: 8 },
+
   // chuglii-supabase — 24/7 self-hosted Supabase for Chuglii.
   // Sessions run ~5h05m then exit cleanly without internal crons or self-chaining.
   // node-watchman is the primary intelligent autotrigger.
