@@ -1,6 +1,11 @@
 package uploader
 
-import "testing"
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
 
 func TestZipStreamtapeCreds(t *testing.T) {
 	cases := []struct {
@@ -55,5 +60,33 @@ func TestNewStreamtapeUploaderAcceptsPairedLists(t *testing.T) {
 	u.creds.rotate()
 	if l, k, ok := splitStreamtapeCred(u.creds.current()); !ok || l != "l2" || k != "k2" {
 		t.Fatalf("after rotate = (%q,%q,%v), want l2/k2/true", l, k, ok)
+	}
+}
+
+func TestStreamtapeHTMLErrorPage200(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`<!DOCTYPE html><html><head><title>oopps</title><style>body{background:#ffc054}</style></head><body>Ooops.. an error occured on our side.</body></html>`))
+	}))
+	defer ts.Close()
+
+	oldBase := streamtapeAPIBase
+	streamtapeAPIBase = ts.URL
+	defer func() { streamtapeAPIBase = oldBase }()
+
+	t.Setenv("STREAMTAPE_CREDS", "")
+	u := NewStreamtapeUploader("l1", "k1")
+	u.client = ts.Client()
+
+	_, err := u.getUploadURL()
+	if err == nil {
+		t.Fatal("expected error on HTML 200 response")
+	}
+	if !strings.Contains(err.Error(), "upstream returned HTML error page") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if isUploadAuthError(err) {
+		t.Fatalf("HTML outage page must not be classified as auth error: %v", err)
 	}
 }

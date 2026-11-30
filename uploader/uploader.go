@@ -674,6 +674,51 @@ func (m *MultiHostUploader) UploadSelected(filePath string, hosts []string) []Up
 	return m.UploadSelectedWithCallback(filePath, hosts, nil)
 }
 
+// IsPerFileSkipError reports whether an upload failed due to a per-file
+// constraint (such as FileHost's 100 MB Cloudflare body limit) rather than a
+// host-wide outage. Callers must not retry the same file on that host or
+// count it toward consecutive-failure host disabling.
+func IsPerFileSkipError(err error) bool {
+	return isFileHostSizeLimitError(err)
+}
+
+// handleUploadFailure classifies an upload error, updates host-level disable /
+// backoff state, and logs the outcome. Extracted so UploadSelectedWithCallback
+// and UploadSelectedPriority share one failure path.
+func (m *MultiHostUploader) handleUploadFailure(host, filePath string, err error) {
+	if IsPerFileSkipError(err) {
+		m.log.Info("upload: skipping %s for %s: %v", host, filePath, err)
+		return
+	}
+	m.log.Error("upload: %s failed for %s: %v", host, filePath, err)
+	if isAccountDisabledError(err) {
+		m.log.Error("upload: %s account can't accept uploads (storage full / banned / suspended) — disabling fleet-wide for %v and alerting the operator", host, accountDisabledCooldown)
+		disableHostAccountLevel(host, err.Error())
+		m.DisableHost(host)
+	} else if isKeysExhausted(err) {
+		m.log.Error("upload: %s has no working keys left — skipping it for %s (auto re-enables; rotate its keys to restore)", host, keysExhaustedCooldown)
+		disableHostFor(host, keysExhaustedCooldown, "all configured keys exhausted")
+		m.DisableHost(host)
+		notifyAccountDisabled(host, "all configured keys exhausted")
+	} else if isUploadAuthError(err) {
+		m.log.Error("upload: %s rejected our credentials — disabling it for the rest of this run", host)
+		m.DisableHost(host)
+		// A dead/banned key only gets fixed by the operator, so
+		// piggyback the new-key alert on the same dedup machinery.
+		// (Fleet-cache check first: a peer that already took the
+		// host fleet-wide owns the incident.)
+		if !isFleetHostBackedOff(host) {
+			notifyAccountDisabled(host, "credentials rejected: "+firstLine(err.Error()))
+		}
+	} else if isHostDead(err) {
+		m.log.Error("upload: %s is permanently unreachable — disabling it for the rest of this run", host)
+		m.DisableHost(host)
+	} else if n := m.recordHostFailure(host); n >= failingHostsThreshold {
+		m.log.Error("upload: %s failed %d files in a row — disabling it for the rest of this run", host, n)
+		m.DisableHost(host)
+	}
+}
+
 // UploadSelectedWithCallback uploads to all selected hosts in parallel.
 // If onHost is non-nil it is called the instant each host succeeds,
 // receiving the host name and download URL — so the caller can persist
@@ -719,33 +764,7 @@ func (m *MultiHostUploader) UploadSelectedWithCallback(filePath string, hosts []
 				link, err = fn(filePath, progressFn)
 			}
 			if err != nil {
-				m.log.Error("upload: %s failed for %s: %v", host, filePath, err)
-				if isAccountDisabledError(err) {
-					m.log.Error("upload: %s account can't accept uploads (storage full / banned / suspended) — disabling fleet-wide for %v and alerting the operator", host, accountDisabledCooldown)
-					disableHostAccountLevel(host, err.Error())
-					m.DisableHost(host)
-				} else if isKeysExhausted(err) {
-					m.log.Error("upload: %s has no working keys left — skipping it for %s (auto re-enables; rotate its keys to restore)", host, keysExhaustedCooldown)
-					disableHostFor(host, keysExhaustedCooldown, "all configured keys exhausted")
-					m.DisableHost(host)
-					notifyAccountDisabled(host, "all configured keys exhausted")
-				} else if isUploadAuthError(err) {
-					m.log.Error("upload: %s rejected our credentials — disabling it for the rest of this run", host)
-					m.DisableHost(host)
-					// A dead/banned key only gets fixed by the operator, so
-					// piggyback the new-key alert on the same dedup machinery.
-					// (Fleet-cache check first: a peer that already took the
-					// host fleet-wide owns the incident.)
-					if !isFleetHostBackedOff(host) {
-						notifyAccountDisabled(host, "credentials rejected: "+firstLine(err.Error()))
-					}
-				} else if isHostDead(err) {
-					m.log.Error("upload: %s is permanently unreachable — disabling it for the rest of this run", host)
-					m.DisableHost(host)
-				} else if n := m.recordHostFailure(host); n >= failingHostsThreshold {
-					m.log.Error("upload: %s failed %d files in a row — disabling it for the rest of this run", host, n)
-					m.DisableHost(host)
-				}
+				m.handleUploadFailure(host, filePath, err)
 			} else {
 				m.log.Info("upload: %s successful for %s: %s", host, filePath, link)
 				m.recordHostSuccess(host)
@@ -815,33 +834,7 @@ func (m *MultiHostUploader) UploadSelectedPriority(filePath string, hosts []stri
 		}
 		results = append(results, UploadResult{Host: host, DownloadLink: link, Error: err})
 		if err != nil {
-			m.log.Error("upload: %s (priority) failed for %s: %v", host, filePath, err)
-			if isAccountDisabledError(err) {
-				m.log.Error("upload: %s account can't accept uploads (storage full / banned / suspended) — disabling fleet-wide for %v and alerting the operator", host, accountDisabledCooldown)
-				disableHostAccountLevel(host, err.Error())
-				m.DisableHost(host)
-			} else if isKeysExhausted(err) {
-				m.log.Error("upload: %s has no working keys left — skipping it for %s (auto re-enables; rotate its keys to restore)", host, keysExhaustedCooldown)
-				disableHostFor(host, keysExhaustedCooldown, "all configured keys exhausted")
-				m.DisableHost(host)
-				notifyAccountDisabled(host, "all configured keys exhausted")
-			} else if isUploadAuthError(err) {
-				m.log.Error("upload: %s rejected our credentials — disabling it for the rest of this run", host)
-				m.DisableHost(host)
-				// A dead/banned key only gets fixed by the operator, so
-				// piggyback the new-key alert on the same dedup machinery.
-				// (Fleet-cache check first: a peer that already took the
-				// host fleet-wide owns the incident.)
-				if !isFleetHostBackedOff(host) {
-					notifyAccountDisabled(host, "credentials rejected: "+firstLine(err.Error()))
-				}
-			} else if isHostDead(err) {
-				m.log.Error("upload: %s is permanently unreachable — disabling it for the rest of this run", host)
-				m.DisableHost(host)
-			} else if n := m.recordHostFailure(host); n >= failingHostsThreshold {
-				m.log.Error("upload: %s failed %d files in a row — disabling it for the rest of this run", host, n)
-				m.DisableHost(host)
-			}
+			m.handleUploadFailure(host, filePath, err)
 		} else {
 			m.log.Info("upload: %s (priority) successful for %s: %s", host, filePath, link)
 			m.recordHostSuccess(host)

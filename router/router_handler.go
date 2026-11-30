@@ -505,9 +505,6 @@ func AdminPage(c *gin.Context) {
 	// ── Nodes ──
 	var nodes []database.Node
 	var assignments []database.ChannelAssignment
-	onlineNodes := 0
-	drainingNodes := 0
-	totalNodeLoad := 0
 	if dbClient := server.GetDBClient(); dbClient != nil {
 		var err error
 		nodes, err = dbClient.GetAllNodes()
@@ -519,16 +516,7 @@ func AdminPage(c *gin.Context) {
 			fmt.Printf("[WARN] admin: failed to load assignments: %v\n", err)
 		}
 	}
-	for _, n := range nodes {
-		if n.Status == "online" {
-			onlineNodes++
-		} else if n.Status == "draining" {
-			drainingNodes++
-		}
-	}
-	// Same as the nodes page: a dead node's frozen current_load must not
-	// inflate the pool load total.
-	totalNodeLoad = sumNodeLoad(nodes)
+	nodes, onlineNodes, drainingNodes, totalNodeLoad := normalizeNodesForDisplay(nodes, time.Now())
 
 	uploadKeys := uploadkeys.Snapshot()
 
@@ -2233,6 +2221,45 @@ func DeleteOrphans(c *gin.Context) {
 
 // ─── Nodes Dashboard ─────────────────────────────────────────────────────────
 
+// staleNodeHeartbeatTimeout matches the coordinator's 180s heartbeat timeout
+// plus a small margin so a node whose DB status is still "online" after an
+// ungraceful exit is shown as offline instead of inflating Online/Load totals.
+const staleNodeHeartbeatTimeout = 5 * time.Minute
+
+// retiredNodeDisplayMaxAge hides nodes whose last heartbeat is older than 24h
+// (matching coordinator.nodePruneAge) so retired nodes don't linger in the UI.
+const retiredNodeDisplayMaxAge = 24 * time.Hour
+
+// normalizeNodesForDisplay returns a copy of nodes with stale-heartbeat rows
+// marked "offline" (and >24h retired rows omitted), along with accurate
+// online/draining counts and active load. Rows with empty/unparseable
+// LastHeartbeat keep their stored Status.
+func normalizeNodesForDisplay(nodes []database.Node, now time.Time) (out []database.Node, onlineCount, drainingCount, totalLoad int) {
+	out = make([]database.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if n.LastHeartbeat != "" {
+			if hb, err := time.Parse(time.RFC3339Nano, n.LastHeartbeat); err == nil {
+				age := now.Sub(hb)
+				if age > retiredNodeDisplayMaxAge {
+					continue
+				}
+				if n.Status != "offline" && age > staleNodeHeartbeatTimeout {
+					n.Status = "offline"
+				}
+			}
+		}
+		out = append(out, n)
+		switch n.Status {
+		case "online":
+			onlineCount++
+		case "draining":
+			drainingCount++
+		}
+	}
+	totalLoad = sumNodeLoad(out)
+	return out, onlineCount, drainingCount, totalLoad
+}
+
 // sumNodeLoad totals the current load across nodes that can still hold
 // channels (online/draining). A node's current_load is only written by its own
 // heartbeat, so an offline node's value is frozen at its last report and counts
@@ -2272,20 +2299,7 @@ func NodesPage(c *gin.Context) {
 		}
 	}
 
-	onlineCount := 0
-	drainingCount := 0
-	for _, n := range nodes {
-		if n.Status == "online" {
-			onlineCount++
-		} else if n.Status == "draining" {
-			drainingCount++
-		}
-	}
-	// Only online/draining nodes contribute to Total Load. An offline
-	// node's current_load is frozen at its last heartbeat and counts
-	// channels that were already reclaimed — including it would inflate
-	// the metric (e.g. a dead node stuck at 280 while holding 0).
-	totalLoad := sumNodeLoad(nodes)
+	nodes, onlineCount, drainingCount, totalLoad := normalizeNodesForDisplay(nodes, time.Now())
 
 	c.HTML(200, "nodes.html", &NodesData{
 		Nodes:         nodes,
@@ -2491,6 +2505,7 @@ func GetNodesJSON(c *gin.Context) {
 		return
 	}
 
+	nodes, _, _, _ = normalizeNodesForDisplay(nodes, time.Now())
 	c.JSON(http.StatusOK, gin.H{"nodes": nodes})
 }
 
@@ -2628,7 +2643,11 @@ func AddToPool(c *gin.Context) {
 	if req.MaxDuration <= 0 {
 		req.MaxDuration = 90
 	}
-	req.Username = strings.TrimSpace(req.Username)
+	req.Username = entity.SanitizeUsername(req.Username)
+	if req.Username == "" {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "username contains no valid characters"})
+		return
+	}
 
 	// Duplicate guard: never add a channel that already exists anywhere.
 	if exists, _, message := poolChannelExists(req.Username, req.Site); exists {

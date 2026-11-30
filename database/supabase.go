@@ -2157,6 +2157,21 @@ func (c *Client) ResetNodeLoad(nodeID string) error {
 	})
 }
 
+// MarkNodeOffline marks a dead/stale node offline, zeroes its frozen
+// current_load, and clears its stale tunnel web_url in a single patch.
+func (c *Client) MarkNodeOffline(nodeID string) error {
+	return c.patch(fmt.Sprintf("/nodes?node_id=eq.%s", url.QueryEscape(nodeID)), map[string]interface{}{
+		"status":       "offline",
+		"current_load": 0,
+		"web_url":      "",
+	})
+}
+
+// DeleteNode removes a retired/long-dead node row from the nodes table.
+func (c *Client) DeleteNode(nodeID string) error {
+	return c.delete(fmt.Sprintf("/nodes?node_id=eq.%s", url.QueryEscape(nodeID)))
+}
+
 // UpdateNodeWebURL sets the public web URL for a node.  Used by the cloudflared
 // tunnel reporter so the admin panel's "Visit" link reflects the live tunnel.
 func (c *Client) UpdateNodeWebURL(nodeID, webURL string) error {

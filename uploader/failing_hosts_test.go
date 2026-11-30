@@ -102,3 +102,40 @@ func TestFailingHostThresholdValues(t *testing.T) {
 		t.Fatalf("failingHostsThreshold = %d, want <= 5 (retrying a broken host burns minutes per file)", failingHostsThreshold)
 	}
 }
+
+// TestPerFileSkipDoesNotDisableHost verifies that FileHost's >=100MB per-file
+// limit error does not increment consecutive failures or disable the host for
+// smaller files later in the same run.
+func TestPerFileSkipDoesNotDisableHost(t *testing.T) {
+	calls := 0
+	u := &MultiHostUploader{
+		log: &nilLogger{},
+		hosts: map[string]uploaderFunc{
+			"FileHost": func(filePath string, _ ProgressFunc) (string, error) {
+				calls++
+				if filePath == "huge.mp4" {
+					return "", errors.New("filehost: file size (200000000 bytes) exceeds host Cloudflare 100MB limit")
+				}
+				return "https://filehost.net/v/ok1234", nil
+			},
+		},
+	}
+
+	for i := 0; i < failingHostsThreshold+2; i++ {
+		res := u.UploadSelected("huge.mp4", []string{"FileHost"})
+		if len(res) != 1 || res[0].Error == nil {
+			t.Fatalf("iteration %d: expected size-limit skip error", i)
+		}
+		if u.isHostDisabled("FileHost") {
+			t.Fatalf("iteration %d: per-file size limit must never disable FileHost", i)
+		}
+	}
+
+	res := u.UploadSelected("small.mp4", []string{"FileHost"})
+	if len(res) != 1 || res[0].Error != nil || res[0].DownloadLink != "https://filehost.net/v/ok1234" {
+		t.Fatalf("small file upload failed after large skips: %+v", res)
+	}
+	if calls != failingHostsThreshold+3 {
+		t.Fatalf("calls = %d, want %d", calls, failingHostsThreshold+3)
+	}
+}

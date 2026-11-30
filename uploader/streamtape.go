@@ -1,15 +1,48 @@
 package uploader
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var (
+	streamtapeHTMLTagRe   = regexp.MustCompile(`<[^>]+>`)
+	streamtapeHTMLNoiseRe = regexp.MustCompile(`(?is)<style[\s\S]*?</style>|<script[\s\S]*?</script>`)
+)
+
+// decodeStreamtapeJSON reads a Streamtape JSON response and produces a clear
+// error when the upstream returns an HTML error/maintenance page with HTTP 200.
+func decodeStreamtapeJSON(resp *http.Response, dst any) error {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return fmt.Errorf("empty response (HTTP %d)", resp.StatusCode)
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if trimmed[0] == '<' || strings.Contains(ct, "text/html") {
+		cleaned := streamtapeHTMLNoiseRe.ReplaceAllString(string(trimmed), " ")
+		cleaned = strings.Join(strings.Fields(streamtapeHTMLTagRe.ReplaceAllString(cleaned, " ")), " ")
+		if len(cleaned) > 160 {
+			cleaned = cleaned[:160]
+		}
+		if cleaned == "" {
+			cleaned = "HTML error page"
+		}
+		return fmt.Errorf("upstream returned HTML error page (HTTP %d): %s", resp.StatusCode, cleaned)
+	}
+	return json.Unmarshal(trimmed, dst)
+}
 
 // streamtapeAPIBase is a var (not const) so tests can point it at a fake server.
 var streamtapeAPIBase = "https://api.streamtape.com"
@@ -187,7 +220,7 @@ func (u *StreamtapeUploader) getUploadURL() (string, error) {
 		}
 
 		var serverResp streamtapeServerResp
-		decodeErr := json.NewDecoder(resp.Body).Decode(&serverResp)
+		decodeErr := decodeStreamtapeJSON(resp, &serverResp)
 		resp.Body.Close()
 		if decodeErr != nil {
 			return "", fmt.Errorf("decode response: %w", decodeErr)
@@ -258,7 +291,7 @@ func (u *StreamtapeUploader) uploadFile(filePath, uploadURL string, progress Pro
 	}
 
 	var uploadResp streamtapeUploadResp
-	if err := json.NewDecoder(resp.Body).Decode(&uploadResp); err != nil {
+	if err := decodeStreamtapeJSON(resp, &uploadResp); err != nil {
 		return "", fmt.Errorf("decode upload response: %w", err)
 	}
 	if uploadResp.Status != 200 {

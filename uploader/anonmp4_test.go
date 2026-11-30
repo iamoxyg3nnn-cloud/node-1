@@ -253,3 +253,61 @@ func TestSetAnonMP4ViewBase(t *testing.T) {
 		t.Fatalf("invalid override must restore default, got %q", anonmp4ViewBase)
 	}
 }
+
+func TestAnonMP4ScrapesClientTokenAndFailsFastOnEmpty200(t *testing.T) {
+	anonmp4TokenMu.Lock()
+	anonmp4CachedToken = ""
+	anonmp4TokenMu.Unlock()
+	defer func() {
+		anonmp4TokenMu.Lock()
+		anonmp4CachedToken = ""
+		anonmp4TokenMu.Unlock()
+	}()
+
+	var tokens []string
+	siteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, `<script>const CLIENT_TOKEN = "scraped_token_1234567890";</script>`)
+		case "/get-upload-node":
+			tokens = append(tokens, r.FormValue("client_token"))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK) // empty body
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer siteSrv.Close()
+
+	oldBase := anonmp4SiteBase
+	anonmp4SiteBase = siteSrv.URL
+	defer func() { anonmp4SiteBase = oldBase }()
+
+	file := filepath.Join(t.TempDir(), "clip.mp4")
+	if err := os.WriteFile(file, make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := NewAnonMP4Uploader().Upload(file)
+	if err == nil {
+		t.Fatal("expected error on empty 200 response")
+	}
+	if !strings.Contains(err.Error(), "empty response") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// First call tries fallback token -> empty 200 -> refreshes from "/" -> retries once with scraped token.
+	if len(tokens) != 2 || tokens[0] != anonmp4ClientToken || tokens[1] != "scraped_token_1234567890" {
+		t.Fatalf("tokens = %v, want [%q, %q]", tokens, anonmp4ClientToken, "scraped_token_1234567890")
+	}
+
+	// Subsequent upload reuses the cached scraped token immediately (single fail-fast hit).
+	tokens = nil
+	_, err = NewAnonMP4Uploader().Upload(file)
+	if err == nil {
+		t.Fatal("expected error on second empty 200 response")
+	}
+	if len(tokens) != 1 || tokens[0] != "scraped_token_1234567890" {
+		t.Fatalf("second upload tokens = %v, want [scraped_token_1234567890]", tokens)
+	}
+}

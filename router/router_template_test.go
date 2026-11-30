@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/teacat/chaturbate-dvr/database"
 	"github.com/teacat/chaturbate-dvr/entity"
@@ -346,5 +347,36 @@ func TestSumNodeLoadAllOffline(t *testing.T) {
 	}
 	if got := sumNodeLoad(nodes); got != 0 {
 		t.Fatalf("sumNodeLoad = %d, want 0 (single offline node)", got)
+	}
+}
+
+func TestNormalizeNodesForDisplay(t *testing.T) {
+	now := time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC)
+	nodes := []database.Node{
+		{NodeID: "node-1", Status: "online", CurrentLoad: 144, LastHeartbeat: now.Add(-30 * time.Second).Format(time.RFC3339Nano)},
+		{NodeID: "node-2", Status: "draining", CurrentLoad: 20, LastHeartbeat: now.Add(-1 * time.Minute).Format(time.RFC3339Nano)},
+		// Crashed node whose DB status is still "online" with frozen load:
+		{NodeID: "node-3", Status: "online", CurrentLoad: 99, LastHeartbeat: now.Add(-10 * time.Minute).Format(time.RFC3339Nano)},
+		// Retired node dead > 24h: must be omitted from display.
+		{NodeID: "node-15", Status: "online", CurrentLoad: 33, LastHeartbeat: now.Add(-48 * time.Hour).Format(time.RFC3339Nano)},
+		// Empty heartbeat preserves stored status:
+		{NodeID: "node-4", Status: "online", CurrentLoad: 10},
+	}
+
+	got, onlineCount, drainingCount, totalLoad := normalizeNodesForDisplay(nodes, now)
+	if len(got) != 4 {
+		t.Fatalf("len(got) = %d, want 4 (retired node-15 omitted)", len(got))
+	}
+	if onlineCount != 2 {
+		t.Fatalf("onlineCount = %d, want 2 (node-1 and node-4)", onlineCount)
+	}
+	if drainingCount != 1 {
+		t.Fatalf("drainingCount = %d, want 1 (node-2)", drainingCount)
+	}
+	if totalLoad != 174 {
+		t.Fatalf("totalLoad = %d, want 174 (144+20+10, stale node-3 and retired node-15 excluded)", totalLoad)
+	}
+	if got[2].NodeID != "node-3" || got[2].Status != "offline" {
+		t.Fatalf("node-3 status = %q, want offline", got[2].Status)
 	}
 }

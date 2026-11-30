@@ -432,3 +432,31 @@ func TestAssignmentSyncKeepsGhostMarkerWhenNewOwnerCapturing(t *testing.T) {
 		t.Fatalf("G's local marker should be dropped as moot now that node-b owns it")
 	}
 }
+
+// TestAssignmentSyncHandlesUnsanitizedDBUsername verifies that a DB row whose
+// username contains characters stripped by ChannelConfig.Sanitize (e.g. '@')
+// matches the sanitized local channel without stopping and re-creating it on
+// every cycle, and uses the raw DB username for DB touch RPCs.
+func TestAssignmentSyncHandlesUnsanitizedDBUsername(t *testing.T) {
+	fake := &fakeSyncDB{
+		nodeAssignments: []database.ChannelAssignment{
+			{Username: "Sexy_Ruby_Hot@xh", Site: "stripchat", AssignedNode: "node-a", Status: "claimed"},
+		},
+	}
+	client := newFakeSyncClient(t, fake)
+
+	stub := newSyncChanStub()
+	stub.local["Sexy_Ruby_Hotxh"] = &syncChannelState{site: "stripchat", recording: false}
+	coord := &Coordinator{NodeID: "node-a", Manager: stub, Client: client}
+	coord.runAssignmentSyncCycleWith(client)
+
+	if len(stub.removed) != 0 {
+		t.Fatalf("must not remove sanitized local channel, removed=%v", stub.removed)
+	}
+	if len(stub.started) != 0 {
+		t.Fatalf("must not re-create already-running channel, started=%v", stub.started)
+	}
+	if fake.record("POST", "/rpc/touch_channel_recordings", `"username":"Sexy_Ruby_Hot@xh"`) == nil {
+		t.Fatalf("expected touch_channel_recordings to address raw DB username; reqs=%+v", fake.reqs)
+	}
+}

@@ -56,9 +56,15 @@ func NormalizeFinalizeMode(mode string) string {
 	}
 }
 
+var invalidUsernameRe = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+
+// SanitizeUsername strips characters not allowed in cam-site handles and trims whitespace.
+func SanitizeUsername(username string) string {
+	return strings.TrimSpace(invalidUsernameRe.ReplaceAllString(username, ""))
+}
+
 func (c *ChannelConfig) Sanitize() {
-	c.Username = regexp.MustCompile(`[^a-zA-Z0-9_-]`).ReplaceAllString(c.Username, "")
-	c.Username = strings.TrimSpace(c.Username)
+	c.Username = SanitizeUsername(c.Username)
 	if c.Site == "" {
 		c.Site = "chaturbate"
 	}

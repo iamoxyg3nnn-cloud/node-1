@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/teacat/chaturbate-dvr/database"
+	"github.com/teacat/chaturbate-dvr/entity"
 )
 
 // assignmentSyncInterval is how often this node reconciles the channels it is
@@ -68,9 +69,16 @@ func (c *Coordinator) runAssignmentSyncCycleWith(db *database.Client) {
 		return
 	}
 
-	dbMap := make(map[string]bool, len(dbAssignments))
+	// Map by both raw DB username and sanitized local username so a malformed DB
+	// row (e.g. containing '@') does not stop and re-create the channel every cycle.
+	dbMap := make(map[string]database.ChannelAssignment, len(dbAssignments)*2)
 	for _, a := range dbAssignments {
-		dbMap[a.Username] = true
+		dbMap[a.Username] = a
+		if san := entity.SanitizeUsername(a.Username); san != "" {
+			if _, exists := dbMap[san]; !exists {
+				dbMap[san] = a
+			}
+		}
 	}
 
 	local := c.Manager.GetLocalChannels()
@@ -98,7 +106,7 @@ func (c *Coordinator) runAssignmentSyncCycleWith(db *database.Client) {
 
 	// Stop local channels no longer assigned to this node.
 	for _, lc := range local {
-		if dbMap[lc] {
+		if _, ok := dbMap[lc]; ok {
 			continue
 		}
 		// Never interrupt an in-progress live recording: stopping it mid-file
@@ -157,7 +165,8 @@ func (c *Coordinator) runAssignmentSyncCycleWith(db *database.Client) {
 
 	// Start channels assigned to this node that aren't running locally yet.
 	for _, a := range dbAssignments {
-		if !localSet[a.Username] {
+		san := entity.SanitizeUsername(a.Username)
+		if !localSet[a.Username] && (san == "" || !localSet[san]) {
 			if err := c.Manager.CreateChannelFromAssignment(&a); err != nil {
 				log.Printf("[coordinator] assignment-sync: start %s error: %v", a.Username, err)
 			}
@@ -174,8 +183,13 @@ func (c *Coordinator) runAssignmentSyncCycleWith(db *database.Client) {
 	// look like it is recording and block the re-pin.
 	idleOwned := make([]database.ChannelAssignment, 0)
 	for _, lc := range local {
-		if !dbMap[lc] && !repinned[lc] {
+		assignment, owned := dbMap[lc]
+		if !owned && !repinned[lc] {
 			continue
+		}
+		dbUsername := lc
+		if owned && assignment.Username != "" {
+			dbUsername = assignment.Username
 		}
 		site, ok := c.Manager.LocalChannelSite(lc)
 		if !ok {
@@ -187,10 +201,10 @@ func (c *Coordinator) runAssignmentSyncCycleWith(db *database.Client) {
 			// The controller never resets markers on a live owner, so without
 			// this the finished recording would stay status='recording' with a
 			// stale is_live until the node goes offline.
-			key := recMarkKey{site: site, username: lc}
+			key := recMarkKey{site: site, username: dbUsername}
 			if c.recordingMarkerIs(key) {
-				if err := db.SetAssignmentStatus(lc, site, "claimed"); err != nil {
-					log.Printf("[coordinator] assignment-sync: reset finished recording %s error: %v", lc, err)
+				if err := db.SetAssignmentStatus(dbUsername, site, "claimed"); err != nil {
+					log.Printf("[coordinator] assignment-sync: reset finished recording %s error: %v", dbUsername, err)
 				}
 				c.clearRecordingMarker(key)
 			}
@@ -202,14 +216,14 @@ func (c *Coordinator) runAssignmentSyncCycleWith(db *database.Client) {
 			// The RPC is owner-filtered server-side (assigned_node=this node AND
 			// status='claimed'), so a row released or reassigned mid-cycle is left
 			// untouched and this can never pin a channel we no longer own.
-			idleOwned = append(idleOwned, database.ChannelAssignment{Username: lc, Site: site})
+			idleOwned = append(idleOwned, database.ChannelAssignment{Username: dbUsername, Site: site})
 			continue
 		}
-		if err := db.MarkChannelRecording(lc, site); err != nil {
-			log.Printf("[coordinator] assignment-sync: mark recording error for %s: %v", lc, err)
+		if err := db.MarkChannelRecording(dbUsername, site); err != nil {
+			log.Printf("[coordinator] assignment-sync: mark recording error for %s: %v", dbUsername, err)
 			continue
 		}
-		c.setRecordingMarker(recMarkKey{site: site, username: lc})
+		c.setRecordingMarker(recMarkKey{site: site, username: dbUsername})
 	}
 
 	// One bulked RPC for the whole owned-idle set instead of a PATCH per
@@ -237,7 +251,7 @@ func (c *Coordinator) runAssignmentSyncCycleWith(db *database.Client) {
 	}
 	c.recordingMarkedMu.Unlock()
 	for _, key := range ghostKeys {
-		if dbMap[key.username] || repinned[key.username] {
+		if _, ok := dbMap[key.username]; ok || repinned[key.username] {
 			continue // still ours — the main loop maintains this row
 		}
 		if c.Manager.IsRecording(key.username) {

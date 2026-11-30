@@ -122,6 +122,11 @@ func (c *Coordinator) StartControllerAssignmentLoop(ctx context.Context) {
 // recordings lost. Only a sustained outage (>= grace) triggers reclamation.
 const nodeReclaimGrace = 20 * time.Minute
 
+// nodePruneAge is how long a node must have had no heartbeat before its row is
+// pruned from the nodes table once all of its assignments have been reclaimed,
+// so retired/decommissioned nodes do not linger in the dashboard or cold-start checks.
+const nodePruneAge = 24 * time.Hour
+
 func (c *Coordinator) runControllerCycle() {
 	if !c.isActive() {
 		return
@@ -266,8 +271,35 @@ func (c *Coordinator) runControllerCycle() {
 		n, err := c.Client.ReclaimChannels(d.NodeID)
 		if err != nil {
 			log.Printf("[controller] reclaim %s error: %v", d.NodeID, err)
-		} else if n > 0 {
+			continue
+		}
+		if n > 0 {
 			log.Printf("[controller] reclaimed %d channels from node %s (down >= %s) and redistributing", n, d.NodeID, nodeReclaimGrace)
+		}
+
+		// Clean up the node row itself once its heartbeat is genuinely stale:
+		// ReclaimChannels only clears channel_assignments, leaving crashed or
+		// retired nodes stuck as status="online" with frozen current_load.
+		hb, perr := time.Parse(time.RFC3339Nano, d.LastHeartbeat)
+		if perr != nil {
+			continue
+		}
+		off := now.Sub(hb)
+		if off < nodeReclaimGrace {
+			continue
+		}
+		if off >= nodePruneAge && n == 0 {
+			if err := c.Client.DeleteNode(d.NodeID); err != nil {
+				log.Printf("[controller] prune retired node %s error: %v", d.NodeID, err)
+			} else {
+				log.Printf("[controller] pruned retired node %s (no heartbeat for %s)", d.NodeID, off.Round(time.Minute))
+			}
+			continue
+		}
+		if d.Status != "offline" || d.CurrentLoad != 0 || d.WebURL != "" {
+			if err := c.Client.MarkNodeOffline(d.NodeID); err != nil {
+				log.Printf("[controller] mark node %s offline error: %v", d.NodeID, err)
+			}
 		}
 	}
 

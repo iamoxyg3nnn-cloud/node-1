@@ -61,6 +61,12 @@ func (f *fakeCtrlDB) handler(w http.ResponseWriter, r *http.Request) {
 		f.resetStaleRecording(r)
 		writeJSON(w, []database.ChannelAssignment{})
 		return
+	case r.Method == "POST" && strings.Contains(r.URL.Path, "/rpc/reclaim_node_channels"):
+		writeJSON(w, []map[string]int{{"reclaimed": 0}})
+		return
+	case (r.Method == "PATCH" || r.Method == "DELETE") && strings.Contains(r.URL.Path, "/nodes"):
+		writeJSON(w, []database.Node{})
+		return
 	default:
 		// Any other RPC would be an unexpected assignment write — make the test
 		// fail loudly if one arrives.
@@ -178,5 +184,36 @@ func TestControllerCycleNeverHandsOffProtectedRecording(t *testing.T) {
 		fake.saw("POST", "/rpc/claim_specific_channel") ||
 		fake.saw("POST", "/rpc/claim_channels") {
 		t.Fatalf("controller must not move or reclaim a protected node's recording; requests=%+v", fake.reqs)
+	}
+}
+
+// TestControllerCycleMarksDeadNodeOfflineAndPrunesRetired verifies that a
+// stale node past nodeReclaimGrace is marked offline with zero load, and a
+// retired node past nodePruneAge (with 0 reclaimed channels) is deleted.
+func TestControllerCycleMarksDeadNodeOfflineAndPrunesRetired(t *testing.T) {
+	now := time.Now().UTC()
+	freshHB := now.Add(-20 * time.Second).Format(time.RFC3339Nano)
+	deadHB := now.Add(-30 * time.Minute).Format(time.RFC3339Nano)
+	retiredHB := now.Add(-48 * time.Hour).Format(time.RFC3339Nano)
+
+	fake := &fakeCtrlDB{
+		nodes: []database.Node{
+			{NodeID: "node-1", Status: "online", LastHeartbeat: freshHB},
+			{NodeID: "node-dead", Status: "online", CurrentLoad: 25, WebURL: "https://dead.trycloudflare.com", LastHeartbeat: deadHB},
+			{NodeID: "node-retired", Status: "online", CurrentLoad: 33, LastHeartbeat: retiredHB},
+		},
+	}
+	client := newFakeCtrlClient(t, fake)
+	coord := &Coordinator{NodeID: "node-1", Client: client}
+	coord.runControllerCycle()
+
+	if !fake.saw("PATCH", "/nodes?node_id=eq.node-dead") {
+		t.Fatalf("expected dead node to be marked offline via PATCH /nodes; reqs=%+v", fake.reqs)
+	}
+	if fake.saw("DELETE", "/nodes?node_id=eq.node-dead") {
+		t.Fatalf("dead node (< 24h) must not be pruned yet; reqs=%+v", fake.reqs)
+	}
+	if !fake.saw("DELETE", "/nodes?node_id=eq.node-retired") {
+		t.Fatalf("expected retired node (> 24h) to be pruned via DELETE /nodes; reqs=%+v", fake.reqs)
 	}
 }

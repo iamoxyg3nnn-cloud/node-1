@@ -2,6 +2,7 @@ package uploader
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,10 +96,10 @@ func normalizeAnonMP4Link(link string) string {
 }
 
 const (
-	// anonmp4ClientToken mirrors the token the anonmp4.to homepage embeds in
-	// its upload JS. If the site ever rotates it, uploads fail with a clear
-	// node-assignment error and the value needs updating here.
-	anonmp4ClientToken  = "TVRBYTRMcTBFNE5TNGI1TVR0M2Y5T1RWOE1UdDMzTVRZYTROVHg3M01kNw"
+	// anonmp4ClientToken is the fallback token if fetching CLIENT_TOKEN from
+	// anonmp4.to's homepage fails or is unavailable (e.g. in unit tests).
+	anonmp4ClientToken  = "TVRRZjlNVHA5MUxxMHQzZDdMcTBFNU5YZDdjNk9EeDdjNk5xME0xTmE0eDdhNA"
+	anonmp4TokenTTL     = 30 * time.Minute
 	anonmp4ChunkSize    = 2 * 1024 * 1024 // the site uploads 2 MiB chunks
 	anonmp4MaxParallel  = 3               // site's per-batch chunk parallelism, reduced to avoid large-chunk zero-byte rejects
 	anonmp4MaxAttempts  = 4               // outer attempts (full node cycle)
@@ -106,6 +108,13 @@ const (
 	// uploadBackoffChunk lives here so the chunk-retry path has a gentler per-chunk
 	// pause than the host-level fail-fast path. The node_url is shared across the whole
 	// parallel batch, so aggressive backoff is less useful than a steady pause.
+)
+
+var (
+	anonmp4ClientTokenRe = regexp.MustCompile(`CLIENT_TOKEN\s*=\s*["']([A-Za-z0-9+/=_-]{16,})["']`)
+	anonmp4TokenMu       sync.Mutex
+	anonmp4CachedToken   string
+	anonmp4TokenFetched  time.Time
 )
 
 // AnonMP4Uploader handles uploading videos to anonmp4.to
@@ -349,11 +358,66 @@ func (u *AnonMP4Uploader) uploadFlow(filePath, fileName string, size int64, prog
 	return link, nil
 }
 
+// currentClientToken returns the cached AnonMP4 CLIENT_TOKEN or the built-in
+// fallback without hitting the homepage on every upload.
+func currentClientToken() string {
+	anonmp4TokenMu.Lock()
+	defer anonmp4TokenMu.Unlock()
+	if anonmp4CachedToken != "" && time.Since(anonmp4TokenFetched) < anonmp4TokenTTL {
+		return anonmp4CachedToken
+	}
+	return anonmp4ClientToken
+}
+
+// refreshClientToken scrapes the current CLIENT_TOKEN from anonmp4SiteBase + "/"
+// and caches it package-wide for anonmp4TokenTTL.
+func (u *AnonMP4Uploader) refreshClientToken() string {
+	tok := anonmp4ClientToken
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", anonmp4SiteBase+"/", nil)
+	if err == nil {
+		req.Header.Set("User-Agent", defaultUserAgent)
+		if resp, err := u.client.Do(req); err == nil {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				if m := anonmp4ClientTokenRe.FindSubmatch(raw); len(m) == 2 {
+					tok = string(m[1])
+				}
+			}
+		}
+	}
+
+	anonmp4TokenMu.Lock()
+	anonmp4CachedToken = tok
+	anonmp4TokenFetched = time.Now()
+	anonmp4TokenMu.Unlock()
+	return tok
+}
+
 // assignUploadNode asks the site for a signed upload node for this filename.
+// If the node-assignment call is rejected (or returns an empty body), it
+// scrapes the homepage once to pick up any rotated CLIENT_TOKEN and retries.
 func (u *AnonMP4Uploader) assignUploadNode(fileName string) (*anonmp4NodeResponse, error) {
+	tok := currentClientToken()
+	node, err := u.assignUploadNodeWithToken(fileName, tok)
+	if err == nil {
+		return node, nil
+	}
+	var rejected *anonmp4RejectedError
+	if errors.As(err, &rejected) {
+		if refreshed := u.refreshClientToken(); refreshed != "" && refreshed != tok {
+			return u.assignUploadNodeWithToken(fileName, refreshed)
+		}
+	}
+	return nil, err
+}
+
+func (u *AnonMP4Uploader) assignUploadNodeWithToken(fileName, clientToken string) (*anonmp4NodeResponse, error) {
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
-	_ = w.WriteField("client_token", anonmp4ClientToken)
+	_ = w.WriteField("client_token", clientToken)
 	_ = w.WriteField("filename", fileName)
 	if err := w.Close(); err != nil {
 		return nil, err
@@ -365,6 +429,8 @@ func (u *AnonMP4Uploader) assignUploadNode(fileName string) (*anonmp4NodeRespons
 	}
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("Origin", anonmp4SiteBase)
+	req.Header.Set("Referer", anonmp4SiteBase+"/")
 	addUploadCookie(req)
 
 	resp, err := u.client.Do(req)
@@ -385,6 +451,9 @@ func (u *AnonMP4Uploader) assignUploadNode(fileName string) (*anonmp4NodeRespons
 			return nil, &anonmp4RejectedError{msg: fmt.Sprintf("node assignment rejected (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))}
 		}
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, &anonmp4RejectedError{msg: fmt.Sprintf("node assignment returned empty response (HTTP %d)", resp.StatusCode)}
 	}
 
 	var node anonmp4NodeResponse
@@ -557,7 +626,7 @@ func (u *AnonMP4Uploader) fetchVideoNode(nodeID, nodeToken, fileName string) (*a
 	w := multipart.NewWriter(&body)
 	_ = w.WriteField("node_id", nodeID)
 	_ = w.WriteField("node_token", nodeToken)
-	_ = w.WriteField("client_token", anonmp4ClientToken)
+	_ = w.WriteField("client_token", currentClientToken())
 	_ = w.WriteField("filename", fileName)
 	if err := w.Close(); err != nil {
 		return nil, err
@@ -569,6 +638,9 @@ func (u *AnonMP4Uploader) fetchVideoNode(nodeID, nodeToken, fileName string) (*a
 	}
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("Origin", anonmp4SiteBase)
+	req.Header.Set("Referer", anonmp4SiteBase+"/")
+	addUploadCookie(req)
 
 	resp, err := u.client.Do(req)
 	if err != nil {
