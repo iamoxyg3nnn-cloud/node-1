@@ -67,7 +67,7 @@ func (m *Manager) SyncRemoteThumbnails() {
 	stLogin := server.Config.StreamtapeLogin
 	stKey := server.Config.StreamtapeKey
 
-	// Load upload links once and index by recording id.
+	// Load upload links and existing sprite URLs once before iterating recordings.
 	links, err := client.GetAllUploadLinks()
 	if err != nil {
 		log.Printf("[remote-thumb] could not load upload links: %v", err)
@@ -77,6 +77,7 @@ func (m *Manager) SyncRemoteThumbnails() {
 	for _, l := range links {
 		linksByRec[l.RecordingID] = append(linksByRec[l.RecordingID], l)
 	}
+	previews := server.LoadAllPreviewLinks()
 
 	recordings, err := client.GetRecordingsMissingThumbnails()
 	if err != nil {
@@ -123,11 +124,27 @@ func (m *Manager) SyncRemoteThumbnails() {
 			// Another node holds the lease for this window.
 			continue
 		}
-		// Find a recovery source among the recording's upload links.
-		var stCode string
+		// Find recovery sources among existing sprite sheets, VOE.sx, and Streamtape.
+		spriteURL := rec.SpriteURL
+		if spriteURL == "" {
+			if prev, ok := previews[rec.Filename]; ok && prev[1] != "" {
+				spriteURL = prev[1]
+			} else if strings.HasSuffix(rec.Filename, ".merged.mp4") {
+				if prev, ok := previews[strings.TrimSuffix(rec.Filename, ".merged.mp4")]; ok && prev[1] != "" {
+					spriteURL = prev[1]
+				}
+			}
+		}
+		var voeURL, stCode string
 		for _, l := range linksByRec[rec.ID] {
 			host := strings.ToLower(l.Host)
-			if strings.Contains(host, "streamtape") && l.URL != "" {
+			if l.URL == "" {
+				continue
+			}
+			switch {
+			case strings.Contains(host, "voe") && voeURL == "":
+				voeURL = l.URL
+			case strings.Contains(host, "streamtape") && stCode == "":
 				if c := recovery.ExtractStreamtapeCode(l.URL); c != "" {
 					stCode = c
 				}
@@ -138,7 +155,25 @@ func (m *Manager) SyncRemoteThumbnails() {
 			localImg  string
 			recoverRR error
 		)
-		if stCode != "" && stLogin != "" && stKey != "" {
+		if spriteURL != "" {
+			attempted++
+			if img, err := recovery.SpriteThumb(spriteURL, workDir, rec.Filename); err != nil {
+				log.Printf("[remote-thumb] %s: sprite recover failed (%v)", rec.Filename, err)
+				recoverRR = err
+			} else {
+				localImg = img
+			}
+		}
+		if localImg == "" && voeURL != "" {
+			attempted++
+			if img, err := recovery.VOEThumb(voeURL, workDir, rec.Filename, rec.Duration); err != nil {
+				log.Printf("[remote-thumb] %s: voe recover failed (%v)", rec.Filename, err)
+				recoverRR = err
+			} else {
+				localImg = img
+			}
+		}
+		if localImg == "" && stCode != "" && stLogin != "" && stKey != "" {
 			attempted++
 			if img, err := recovery.StreamtapeThumb(stCode, workDir, stLogin, stKey, 4, 2, 0); err != nil {
 				log.Printf("[remote-thumb] %s: streamtape recover failed (%v)", rec.Filename, err)
@@ -153,7 +188,7 @@ func (m *Manager) SyncRemoteThumbnails() {
 			continue
 		}
 		if localImg == "" {
-			log.Printf("[remote-thumb] %s: no recoverable thumbnail (streamtape ticket unavailable)", rec.Filename)
+			log.Printf("[remote-thumb] %s: no recoverable thumbnail (no sprite/VOE/Streamtape source)", rec.Filename)
 			markRemoteThumbFailed(rec.Filename)
 			continue
 		}
@@ -176,14 +211,13 @@ func (m *Manager) SyncRemoteThumbnails() {
 			continue
 		}
 
-		// Persist to both tables. These recordings have no sprite/preview, so
-		// only the thumbnail is written (empty fields are preserved by the API).
-		if err := server.UpdateRecordingThumbnails(rec.Filename, primary, "", ""); err != nil {
+		// Persist to both tables, keeping any existing sprite URL and storing mirrors.
+		if err := server.UpdateRecordingThumbnailsWithMirrors(rec.Filename, primary, spriteURL, "", mirrors, nil, nil); err != nil {
 			log.Printf("[remote-thumb] %s: patch recordings: %v", rec.Filename, err)
 			markRemoteThumbFailed(rec.Filename)
 			continue
 		}
-		if err := server.SavePreviewLinks(rec.Filename, primary, "", "", mirrors, nil, nil); err != nil {
+		if err := server.SavePreviewLinks(rec.Filename, primary, spriteURL, "", mirrors, nil, nil); err != nil {
 			log.Printf("[remote-thumb] %s: patch preview_images: %v", rec.Filename, err)
 		}
 		log.Printf("[remote-thumb] %s: recovered -> %s (%d host mirrors)", rec.Filename, primary, len(mirrors))

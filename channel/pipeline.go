@@ -835,7 +835,13 @@ func (p *Pipeline) stageSaveMetadata(ch *Channel) error {
 		}
 	}
 
-	if err := server.SaveRecordingWithLinks(
+	p.mu.Lock()
+	thumbMirrors := mergeMirrorMaps(nil, p.ThumbMirrors)
+	spriteMirrors := mergeMirrorMaps(nil, p.SpriteMirrors)
+	previewMirrors := mergeMirrorMaps(nil, p.PreviewMirrors)
+	p.mu.Unlock()
+
+	if err := server.SaveRecordingWithLinksWithMirrors(
 		ch.Config.Username,
 		p.Filename,
 		timestamp,
@@ -852,6 +858,9 @@ func (p *Pipeline) stageSaveMetadata(ch *Channel) error {
 		p.ThumbURL,
 		p.SpriteURL,
 		p.PreviewURL,
+		thumbMirrors,
+		spriteMirrors,
+		previewMirrors,
 		p.Links,
 	); err != nil {
 		ch.Error("upload: failed to save to Supabase: %v", err)

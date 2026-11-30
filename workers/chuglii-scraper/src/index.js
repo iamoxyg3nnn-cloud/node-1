@@ -94,10 +94,17 @@ export default {
   // Cloudflare Cron Trigger (Runs every 15 minutes automatically)
   async scheduled(event, env, ctx) {
     // Ingests every new video from the global latest feed + Pakistani category
-    ctx.waitUntil(Promise.all([
-      syncGlobalFeed(env, 2),
-      syncCategory(env, "pakistani", 1),
-    ]));
+    ctx.waitUntil((async () => {
+      const results = await Promise.allSettled([
+        syncGlobalFeed(env, 2),
+        syncCategory(env, "pakistani", 1),
+      ]);
+      for (const res of results) {
+        if (res.status === "rejected") {
+          console.error("[chuglii-scraper] scheduled task failed:", res.reason?.message || res.reason);
+        }
+      }
+    })());
   },
 };
 
@@ -286,28 +293,44 @@ async function scrapePage(pageNum, category = null) {
   return items;
 }
 
-async function sendBatchToSupabase(env, items) {
+const RETRYABLE_SUPABASE_STATUSES = new Set([502, 503, 504, 520, 521, 522, 524, 530]);
+
+async function sendBatchToSupabase(env, items, maxAttempts = 3) {
   if (!items || items.length === 0) return { count: 0, success: true };
 
   const supabaseUrl = env.SUPABASE_URL || "https://supabase.chuglii.in";
   const supabaseKey = env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_ANON_KEY;
+  const endpoint = `${supabaseUrl}/rest/v1/rpc/scraper_upsert_videos`;
+  const payload = JSON.stringify({ items });
 
-  const res = await fetch(`${supabaseUrl}/rest/v1/rpc/scraper_upsert_videos`, {
-    method: "POST",
-    headers: {
-      "apikey": supabaseKey,
-      "Authorization": `Bearer ${supabaseKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ items }),
-  });
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let res;
+    try {
+      res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "apikey": supabaseKey,
+          "Authorization": `Bearer ${supabaseKey}`,
+          "Content-Type": "application/json",
+        },
+        body: payload,
+      });
+    } catch (err) {
+      if (attempt === maxAttempts) throw err;
+      console.warn(`[supabase] network error (${err.message}), retrying (${attempt}/${maxAttempts})...`);
+      await new Promise((r) => setTimeout(r, 1000 * Math.pow(2, attempt - 1)));
+      continue;
+    }
 
-  if (!res.ok) {
+    if (res.ok) return await res.json();
+
     const errorText = await res.text();
-    throw new Error(`Supabase upsert failed [${res.status}]: ${errorText}`);
+    if (!RETRYABLE_SUPABASE_STATUSES.has(res.status) || attempt === maxAttempts) {
+      throw new Error(`Supabase upsert failed [${res.status}]: ${errorText}`);
+    }
+    console.warn(`[supabase] HTTP ${res.status} on upsert, retrying (${attempt}/${maxAttempts})...`);
+    await new Promise((r) => setTimeout(r, 1000 * Math.pow(2, attempt - 1)));
   }
-
-  return await res.json();
 }
 
 async function syncCategory(env, category, maxPages = 2) {

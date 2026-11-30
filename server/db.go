@@ -886,29 +886,39 @@ func SaveChannelProfile(p *database.ChannelProfile) error {
 // Preview URLs should be saved separately via SavePreviewLinks before calling this.
 // This function only saves the recording metadata and upload links.
 func SaveRecordingWithLinks(username, filename, timestamp, roomTitle string, tags []string, viewers int, resolution string, framerate int, filesize int64, duration float64, gender, endReason, embedURL, thumbnailURL, spriteURL, previewURL string, links map[string]string) error {
+	return SaveRecordingWithLinksWithMirrors(username, filename, timestamp, roomTitle, tags, viewers, resolution, framerate, filesize, duration, gender, endReason, embedURL, thumbnailURL, spriteURL, previewURL, nil, nil, nil, links)
+}
+
+// SaveRecordingWithLinksWithMirrors saves a recording, its upload links, and any
+// accumulated image-host mirror maps atomically to Supabase (both `recordings`
+// and `preview_images` rows).
+func SaveRecordingWithLinksWithMirrors(username, filename, timestamp, roomTitle string, tags []string, viewers int, resolution string, framerate int, filesize int64, duration float64, gender, endReason, embedURL, thumbnailURL, spriteURL, previewURL string, thumbMirrors, spriteMirrors, previewMirrors map[string]string, links map[string]string) error {
 	client := GetDBClient()
 	if client == nil {
 		return fmt.Errorf("Supabase not configured")
 	}
 
 	rec := &database.Recording{
-		Username:     username,
-		Filename:     filename,
-		Timestamp:    timestamp,
-		RoomTitle:    roomTitle,
-		Tags:         mergeHashtags(roomTitle, tags),
-		Viewers:      viewers,
-		Resolution:   resolution,
-		Framerate:    framerate,
-		Filesize:     filesize,
-		Duration:     duration,
-		Gender:       gender,
-		EndReason:    endReason,
-		EmbedURL:     embedURL,
-		ThumbnailURL: thumbnailURL,
-		SpriteURL:    spriteURL,
-		PreviewURL:   previewURL,
-		InstanceID:   DBInstanceID(),
+		Username:         username,
+		Filename:         filename,
+		Timestamp:        timestamp,
+		RoomTitle:        roomTitle,
+		Tags:             mergeHashtags(roomTitle, tags),
+		Viewers:          viewers,
+		Resolution:       resolution,
+		Framerate:        framerate,
+		Filesize:         filesize,
+		Duration:         duration,
+		Gender:           gender,
+		EndReason:        endReason,
+		EmbedURL:         embedURL,
+		ThumbnailURL:     thumbnailURL,
+		SpriteURL:        spriteURL,
+		PreviewURL:       previewURL,
+		ThumbnailMirrors: thumbMirrors,
+		SpriteMirrors:    spriteMirrors,
+		PreviewMirrors:   previewMirrors,
+		InstanceID:       DBInstanceID(),
 	}
 
 	var uploadLinks []database.UploadLink
@@ -921,12 +931,15 @@ func SaveRecordingWithLinks(username, filename, timestamp, roomTitle string, tag
 	}
 
 	preview := &database.PreviewImage{
-		Filename:     filename,
-		ThumbnailURL: thumbnailURL,
-		SpriteURL:    spriteURL,
-		PreviewURL:   previewURL,
-		UploadedAt:   time.Now().UTC().Format("2006-01-02T15:04:05Z"),
-		InstanceID:   DBInstanceID(),
+		Filename:         filename,
+		ThumbnailURL:     thumbnailURL,
+		SpriteURL:        spriteURL,
+		PreviewURL:       previewURL,
+		ThumbnailMirrors: thumbMirrors,
+		SpriteMirrors:    spriteMirrors,
+		PreviewMirrors:   previewMirrors,
+		UploadedAt:       time.Now().UTC().Format("2006-01-02T15:04:05Z"),
+		InstanceID:       DBInstanceID(),
 	}
 
 	// ── Fast path: single atomic RPC (recording + links + preview) ────
@@ -1410,10 +1423,16 @@ func LoadRecordingThumbnails(filename string) (thumbURL, spriteURL, previewURL s
 // empty fields are left untouched so a caller that only has a thumbnail never
 // clobbers an existing sprite/preview that may carry richer mirrors.
 func UpdateRecordingThumbnails(filename, thumbnailURL, spriteURL, previewURL string) error {
-	if thumbnailURL == "" && spriteURL == "" && previewURL == "" {
+	return UpdateRecordingThumbnailsWithMirrors(filename, thumbnailURL, spriteURL, previewURL, nil, nil, nil)
+}
+
+// UpdateRecordingThumbnailsWithMirrors patches the thumbnail/sprite/preview URLs
+// and optional mirror maps onto an existing recordings row.
+func UpdateRecordingThumbnailsWithMirrors(filename, thumbnailURL, spriteURL, previewURL string, thumbMirrors, spriteMirrors, previewMirrors map[string]string) error {
+	if thumbnailURL == "" && spriteURL == "" && previewURL == "" && len(thumbMirrors) == 0 && len(spriteMirrors) == 0 && len(previewMirrors) == 0 {
 		return nil
 	}
-	fields := map[string]string{}
+	fields := map[string]interface{}{}
 	if thumbnailURL != "" {
 		fields["thumbnail_url"] = thumbnailURL
 	}
@@ -1422,6 +1441,15 @@ func UpdateRecordingThumbnails(filename, thumbnailURL, spriteURL, previewURL str
 	}
 	if previewURL != "" {
 		fields["preview_url"] = previewURL
+	}
+	if len(thumbMirrors) > 0 {
+		fields["thumbnail_mirrors"] = thumbMirrors
+	}
+	if len(spriteMirrors) > 0 {
+		fields["sprite_mirrors"] = spriteMirrors
+	}
+	if len(previewMirrors) > 0 {
+		fields["preview_mirrors"] = previewMirrors
 	}
 	body, err := json.Marshal(fields)
 	if err != nil {
