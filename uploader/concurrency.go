@@ -32,6 +32,7 @@ var (
 		"Dropload":   make(chan struct{}, defaultHostConcurrency),
 		"FileHost":   make(chan struct{}, defaultHostConcurrency),
 		"AnonMP4":    make(chan struct{}, defaultHostConcurrency),
+		"VikingFile": make(chan struct{}, defaultHostConcurrency),
 		// Image upload hosts (thumbnails, sprites, previews)
 		"Catbox":         make(chan struct{}, defaultHostConcurrency),
 		"Pixhost":        make(chan struct{}, defaultHostConcurrency),

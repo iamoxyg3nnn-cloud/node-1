@@ -1,20 +1,46 @@
 package uploader
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // fileHostAPIBase is a var so tests can point it at a fake server.
 var fileHostAPIBase = "https://filehost.net/api"
+
+// fileHostChunkedThreshold is the file size above which uploads switch from a
+// single multipart POST to FileHost's resumable chunked upload API (/api/uploads/chunked).
+// Matches FileHost's official client threshold (64 MB) and stays well below
+// Cloudflare's 100 MB request-body cap. Overridden in tests.
+var fileHostChunkedThreshold int64 = 64 * 1024 * 1024
+
+const (
+	fileHostDefaultChunkBytes int64 = 8 * 1024 * 1024
+	fileHostChunkParallel           = 3
+	fileHostChunkMaxRetries         = 5
+	fileHostChunkTimeout            = 5 * time.Minute
+	fileHostAPITimeout              = 60 * time.Second
+)
+
+var (
+	errFileHostChunkSessionExpired  = errors.New("filehost: chunked upload session expired")
+	errFileHostChunkEndpointMissing = errors.New("filehost: chunked upload endpoint unavailable")
+)
 
 // fileHostCodeRe is an allowlist for plausible FileHost file codes.
 var fileHostCodeRe = regexp.MustCompile(`^[A-Za-z0-9_-]{4,}$`)
@@ -148,12 +174,8 @@ func (u *FileHostUploader) UploadWithProgress(filePath string, progress Progress
 		return "", fmt.Errorf("FileHost API key not configured")
 	}
 
-	// FileHost is fronted by Cloudflare proxy which enforces a strict 100MB
-	// request body limit. Pre-check file size to fail fast and prevent wasting
-	// upload bandwidth on files that Cloudflare will reject with HTTP 413.
-	if fi, err := os.Stat(filePath); err == nil && fi.Size() >= 100*1024*1024 {
-		return "", fmt.Errorf("filehost: file size (%d bytes) exceeds host Cloudflare 100MB limit", fi.Size())
-	}
+	fi, statErr := os.Stat(filePath)
+	useChunked := statErr == nil && fi.Size() > fileHostChunkedThreshold
 
 	release, ok := acquireHostSem("FileHost")
 	if !ok {
@@ -181,6 +203,28 @@ func (u *FileHostUploader) UploadWithProgress(filePath string, progress Progress
 	for k := 0; k < keyAttempts; k++ {
 		key := u.keys.current()
 
+		if useChunked {
+			downloadLink, err := u.uploadChunked(filePath, fi, key, progress)
+			if err == nil {
+				return downloadLink, nil
+			}
+			lastErr = fmt.Errorf("chunked upload: %w", err)
+			if isFileHostQuotaError(err) {
+				u.keys.rotateReason("storage quota full")
+				lastErr = nil
+				continue
+			}
+			if isFileHostAuthError(err) {
+				u.keys.rotateReason("key rejected (auth failed)")
+				lastErr = nil
+				continue
+			}
+			if isFileHostSizeLimitError(err) {
+				return "", lastErr
+			}
+			continue
+		}
+
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			if attempt > 1 {
 				time.Sleep(uploadBackoff(attempt-2, lastErr))
@@ -189,6 +233,21 @@ func (u *FileHostUploader) UploadWithProgress(filePath string, progress Progress
 			downloadLink, err := u.uploadFile(filePath, key, wrapped)
 			if err != nil {
 				lastErr = fmt.Errorf("upload file: %w", err)
+				if isFileHostSizeLimitError(err) {
+					// Fallback to chunked upload when the single-POST server
+					// hits Cloudflare's 100 MB cap on a <=64 MB file.
+					if statErr == nil && fi.Size() > 0 {
+						bodyFullySent = false
+						chunkLink, chunkErr := u.uploadChunked(filePath, fi, key, progress)
+						if chunkErr == nil {
+							return chunkLink, nil
+						}
+						if !errors.Is(chunkErr, errFileHostChunkEndpointMissing) {
+							lastErr = fmt.Errorf("chunked fallback: %w", chunkErr)
+						}
+					}
+					return "", lastErr
+				}
 				if isFileHostQuotaError(err) {
 					bodyFullySent = false
 					u.keys.rotateReason("storage quota full")
@@ -201,8 +260,10 @@ func (u *FileHostUploader) UploadWithProgress(filePath string, progress Progress
 					lastErr = nil
 					break
 				}
-				if isFileHostSizeLimitError(err) {
-					return "", lastErr
+				if isFileHostProcessingError(err) {
+					bodyFullySent = false
+					time.Sleep(30 * time.Second)
+					continue
 				}
 				if bodyFullySent {
 					return "", lastErr
@@ -225,8 +286,17 @@ func (u *FileHostUploader) UploadWithProgress(filePath string, progress Progress
 	return "", fmt.Errorf("all FileHost attempts failed")
 }
 
-func isFileHostAuthError(err error) bool {
+func isFileHostProcessingError(err error) bool {
 	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "processing") ||
+		strings.Contains(msg, "too many videos")
+}
+
+func isFileHostAuthError(err error) bool {
+	if err == nil || isFileHostProcessingError(err) || isFileHostQuotaError(err) {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
@@ -267,15 +337,17 @@ func isFileHostQuotaError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "storage") ||
+	return strings.Contains(msg, "507") ||
+		strings.Contains(msg, "insufficient storage") ||
+		strings.Contains(msg, "storage") ||
 		strings.Contains(msg, "disk") ||
 		strings.Contains(msg, "quota") ||
 		strings.Contains(msg, "not enough space") ||
 		strings.Contains(msg, "no space left") ||
+		strings.Contains(msg, "daily upload limit") ||
 		strings.Contains(msg, "upload limit") ||
 		strings.Contains(msg, "limit reached") ||
-		strings.Contains(msg, "over capacity") ||
-		isFileHostSizeLimitError(err)
+		strings.Contains(msg, "over capacity")
 }
 
 func (u *FileHostUploader) getUploadServer(key string) (string, error) {
@@ -373,4 +445,550 @@ func (u *FileHostUploader) uploadFile(filePath, key string, progress ProgressFun
 	// The site's canonical view URL is /v/<code> (the bare /<code> form 404s
 	// since FileHost changed their routing — verified live 2026-11-15).
 	return fileHostViewBase + "/v/" + code, nil
+}
+
+type fileHostChunkedStartReq struct {
+	Name     string `json:"name"`
+	Size     int64  `json:"size"`
+	Modified int64  `json:"modified"`
+	FolderID string `json:"folder_id"`
+	Title    string `json:"title"`
+}
+
+type fileHostChunkedStartResp struct {
+	Status        string `json:"status"`
+	Message       string `json:"message"`
+	Msg           string `json:"msg"`
+	UploadID      string `json:"upload_id"`
+	ChunkBytes    int64  `json:"chunk_bytes"`
+	ChunkCount    int    `json:"chunk_count"`
+	ReceivedBytes int64  `json:"received_bytes"`
+	Missing       []int  `json:"missing"`
+	Resumed       bool   `json:"resumed"`
+	ChunkURL      string `json:"chunk_url"`
+	ChunkToken    string `json:"chunk_token"`
+}
+
+type fileHostChunkedCompleteResp struct {
+	Status  string `json:"status"`
+	Message string `json:"message"`
+	Msg     string `json:"msg"`
+	Code    string `json:"code"`
+	Kind    string `json:"kind"`
+	Missing []int  `json:"missing"`
+	Video   *struct {
+		PublicID string `json:"public_id"`
+		WatchURL string `json:"watch_url"`
+	} `json:"video"`
+	File *struct {
+		ID string `json:"id"`
+	} `json:"file"`
+}
+
+func (r fileHostChunkedCompleteResp) resolvedCode() string {
+	if c := fileHostCode(r.Code); c != "" {
+		return c
+	}
+	if r.Video != nil {
+		if c := fileHostCode(r.Video.PublicID); c != "" {
+			return c
+		}
+		if c := fileHostCode(r.Video.WatchURL); c != "" {
+			return c
+		}
+	}
+	if r.File != nil {
+		if c := fileHostCode(r.File.ID); c != "" {
+			return c
+		}
+	}
+	return ""
+}
+
+func fileHostChunkLength(total, chunkBytes int64, idx int) int64 {
+	if idx < 0 || chunkBytes <= 0 {
+		return 0
+	}
+	offset := int64(idx) * chunkBytes
+	if offset >= total {
+		return 0
+	}
+	rem := total - offset
+	if rem > chunkBytes {
+		return chunkBytes
+	}
+	return rem
+}
+
+func fileHostJoinChunkURL(chunkURL, uploadID string, idx int) string {
+	if chunkURL != "" {
+		if !strings.HasSuffix(chunkURL, "/") && !strings.Contains(chunkURL, "?") {
+			chunkURL += "/"
+		}
+		return chunkURL + strconv.Itoa(idx)
+	}
+	return fmt.Sprintf("%s/uploads/chunked/%s/%d", fileHostAPIBase, url.PathEscape(uploadID), idx)
+}
+
+func fileHostRetryWait(attempt int, retryAfterHeader string) time.Duration {
+	if s := strings.TrimSpace(retryAfterHeader); s != "" {
+		if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
+			d := time.Duration(secs) * time.Second
+			if d > 60*time.Second {
+				return 60 * time.Second
+			}
+			return d
+		}
+	}
+	d := time.Second << uint(attempt-1)
+	if d > 30*time.Second {
+		return 30 * time.Second
+	}
+	return d
+}
+
+func fileHostParseChunkError(action string, statusCode int, body []byte, hdr http.Header) error {
+	var parsed struct {
+		Message string `json:"message"`
+		Msg     string `json:"msg"`
+	}
+	var detail string
+	if json.Unmarshal(body, &parsed) == nil {
+		if m := strings.TrimSpace(parsed.Message); m != "" {
+			detail = m
+		} else if m := strings.TrimSpace(parsed.Msg); m != "" {
+			detail = m
+		}
+	}
+	if detail == "" {
+		detail = snippet(body)
+	}
+	if statusCode == http.StatusTooManyRequests && hdr != nil && strings.TrimSpace(hdr.Get("X-UploadRemaining-Day")) == "0" {
+		if detail == "" {
+			detail = "daily upload limit reached"
+		} else {
+			detail += " (daily upload limit reached)"
+		}
+	}
+	if detail == "" {
+		return fmt.Errorf("%s failed with status %d", action, statusCode)
+	}
+	return fmt.Errorf("%s failed with status %d: %s", action, statusCode, detail)
+}
+
+type chunkProgressReader struct {
+	host         string
+	r            io.Reader
+	sentTotal    *int64
+	total        int64
+	bytesAdded   int64
+	lastReported int64
+	progress     ProgressFunc
+}
+
+func (c *chunkProgressReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.bytesAdded += int64(n)
+		cur := atomic.AddInt64(c.sentTotal, int64(n))
+		if c.progress != nil && (cur-c.lastReported >= 256*1024 || cur >= c.total) {
+			c.lastReported = cur
+			if cur > c.total {
+				cur = c.total
+			}
+			host := c.host
+			if host == "" {
+				host = "FileHost"
+			}
+			c.progress(host, cur, c.total)
+		}
+	}
+	return n, err
+}
+
+func (u *FileHostUploader) uploadChunked(filePath string, fi os.FileInfo, key string, progress ProgressFunc) (string, error) {
+	if fi == nil {
+		var err error
+		fi, err = os.Stat(filePath)
+		if err != nil {
+			return "", fmt.Errorf("stat file: %w", err)
+		}
+	}
+	total := fi.Size()
+	if total <= 0 {
+		return "", fmt.Errorf("filehost: empty file cannot be uploaded")
+	}
+
+	file, err := os.Open(filePath)
+	if err != nil {
+		return "", fmt.Errorf("open file: %w", err)
+	}
+	defer file.Close()
+
+	name := filepath.Base(filePath)
+	modified := fi.ModTime().Unix()
+
+	for sessionAttempt := 0; sessionAttempt < 2; sessionAttempt++ {
+		startResp, err := u.startChunkedUpload(key, name, total, modified)
+		if err != nil {
+			return "", err
+		}
+
+		chunkBytes := startResp.ChunkBytes
+		if chunkBytes <= 0 {
+			chunkBytes = fileHostDefaultChunkBytes
+		}
+
+		var missingBytes int64
+		for _, idx := range startResp.Missing {
+			missingBytes += fileHostChunkLength(total, chunkBytes, idx)
+		}
+		sentBytes := total - missingBytes
+		if sentBytes < 0 {
+			sentBytes = 0
+		}
+		if progress != nil {
+			progress("FileHost", sentBytes, total)
+		}
+
+		if len(startResp.Missing) > 0 {
+			err = u.uploadMissingChunks(file, total, chunkBytes, key, startResp, startResp.Missing, &sentBytes, progress)
+			if errors.Is(err, errFileHostChunkSessionExpired) && sessionAttempt == 0 {
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+		}
+
+		link, err := u.completeChunkedUpload(file, total, chunkBytes, key, startResp, &sentBytes, progress)
+		if errors.Is(err, errFileHostChunkSessionExpired) && sessionAttempt == 0 {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return link, nil
+	}
+
+	return "", fmt.Errorf("filehost: chunked upload failed after session restart")
+}
+
+func (u *FileHostUploader) startChunkedUpload(key, name string, size, modified int64) (*fileHostChunkedStartResp, error) {
+	payload := fileHostChunkedStartReq{
+		Name:     name,
+		Size:     size,
+		Modified: modified,
+		FolderID: "0",
+		Title:    name,
+	}
+	rawReq, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal chunked start: %w", err)
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), fileHostAPITimeout)
+		req, err := http.NewRequestWithContext(ctx, "POST", fileHostAPIBase+"/uploads/chunked", bytes.NewReader(rawReq))
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("create chunked start request: %w", err)
+		}
+		req.Header.Set("X-API-Key", key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", defaultUserAgent)
+
+		resp, err := u.client.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = fmt.Errorf("start chunked upload: %w", err)
+			if attempt < 3 {
+				time.Sleep(fileHostRetryWait(attempt, ""))
+				continue
+			}
+			return nil, lastErr
+		}
+
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, errFileHostChunkEndpointMissing
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			lastErr = fileHostParseChunkError("start chunked upload", resp.StatusCode, bodyBytes, resp.Header)
+			if isFileHostQuotaError(lastErr) {
+				return nil, lastErr
+			}
+			if attempt < 3 {
+				time.Sleep(fileHostRetryWait(attempt, resp.Header.Get("Retry-After")))
+				continue
+			}
+			return nil, lastErr
+		}
+		if resp.StatusCode >= 400 {
+			err := fileHostParseChunkError("start chunked upload", resp.StatusCode, bodyBytes, resp.Header)
+			if resp.StatusCode == http.StatusForbidden && isFileHostProcessingError(err) && attempt < 3 {
+				lastErr = err
+				time.Sleep(fileHostRetryWait(attempt, resp.Header.Get("Retry-After")))
+				continue
+			}
+			return nil, err
+		}
+
+		var startResp fileHostChunkedStartResp
+		if err := json.Unmarshal(bodyBytes, &startResp); err != nil {
+			return nil, fmt.Errorf("decode chunked start response: %w", err)
+		}
+		if startResp.Status != "ok" || startResp.UploadID == "" {
+			return nil, fileHostParseChunkError("start chunked upload", resp.StatusCode, bodyBytes, resp.Header)
+		}
+		return &startResp, nil
+	}
+	return nil, lastErr
+}
+
+func (u *FileHostUploader) uploadMissingChunks(
+	file *os.File,
+	total, chunkBytes int64,
+	key string,
+	startResp *fileHostChunkedStartResp,
+	missing []int,
+	sentBytes *int64,
+	progress ProgressFunc,
+) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	jobs := make(chan int, len(missing))
+	for _, idx := range missing {
+		jobs <- idx
+	}
+	close(jobs)
+
+	workers := fileHostChunkParallel
+	if len(missing) < workers {
+		workers = len(missing)
+	}
+	if workers < 1 {
+		return nil
+	}
+
+	var firstErr error
+	var errOnce sync.Once
+	setErr := func(err error) {
+		errOnce.Do(func() {
+			firstErr = err
+			cancel()
+		})
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if err := u.uploadChunkWithRetry(ctx, file, total, chunkBytes, key, startResp, idx, sentBytes, progress); err != nil {
+					setErr(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
+}
+
+func (u *FileHostUploader) uploadChunkWithRetry(
+	ctx context.Context,
+	file *os.File,
+	total, chunkBytes int64,
+	key string,
+	startResp *fileHostChunkedStartResp,
+	idx int,
+	sentBytes *int64,
+	progress ProgressFunc,
+) error {
+	partLen := fileHostChunkLength(total, chunkBytes, idx)
+	if partLen <= 0 {
+		return nil
+	}
+	offset := int64(idx) * chunkBytes
+	partURL := fileHostJoinChunkURL(startResp.ChunkURL, startResp.UploadID, idx)
+
+	var lastErr error
+	for attempt := 1; attempt <= fileHostChunkMaxRetries; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		reqCtx, cancel := context.WithTimeout(ctx, fileHostChunkTimeout)
+		sr := io.NewSectionReader(file, offset, partLen)
+		pr := &chunkProgressReader{
+			r:         sr,
+			sentTotal: sentBytes,
+			total:     total,
+			progress:  progress,
+		}
+
+		req, err := http.NewRequestWithContext(reqCtx, "POST", partURL, pr)
+		if err != nil {
+			cancel()
+			return fmt.Errorf("create chunk %d request: %w", idx, err)
+		}
+		if startResp.ChunkToken != "" {
+			req.Header.Set("X-Upload-Token", startResp.ChunkToken)
+		} else {
+			req.Header.Set("X-API-Key", key)
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", defaultUserAgent)
+		req.ContentLength = partLen
+
+		resp, err := u.client.Do(req)
+		if err != nil {
+			cancel()
+			if pr.bytesAdded > 0 {
+				atomic.AddInt64(sentBytes, -pr.bytesAdded)
+			}
+			lastErr = fmt.Errorf("send chunk %d: %w", idx, err)
+			if attempt < fileHostChunkMaxRetries && ctx.Err() == nil {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(fileHostRetryWait(attempt, "")):
+				}
+				continue
+			}
+			return lastErr
+		}
+
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
+			var ack struct {
+				Status string `json:"status"`
+			}
+			if len(bodyBytes) == 0 || json.Unmarshal(bodyBytes, &ack) != nil || ack.Status == "" || ack.Status == "ok" {
+				return nil
+			}
+			err = fileHostParseChunkError(fmt.Sprintf("chunk %d", idx), resp.StatusCode, bodyBytes, resp.Header)
+		} else if resp.StatusCode == http.StatusNotFound {
+			if pr.bytesAdded > 0 {
+				atomic.AddInt64(sentBytes, -pr.bytesAdded)
+			}
+			return errFileHostChunkSessionExpired
+		} else {
+			err = fileHostParseChunkError(fmt.Sprintf("chunk %d", idx), resp.StatusCode, bodyBytes, resp.Header)
+		}
+
+		if pr.bytesAdded > 0 {
+			atomic.AddInt64(sentBytes, -pr.bytesAdded)
+		}
+		lastErr = err
+
+		retryable := resp.StatusCode == http.StatusRequestTimeout ||
+			resp.StatusCode == http.StatusTooManyRequests ||
+			(resp.StatusCode >= 500 && resp.StatusCode != http.StatusInsufficientStorage)
+		if !retryable || isFileHostQuotaError(err) || isFileHostAuthError(err) {
+			return err
+		}
+		if attempt < fileHostChunkMaxRetries {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(fileHostRetryWait(attempt, resp.Header.Get("Retry-After"))):
+			}
+		}
+	}
+	return lastErr
+}
+
+func (u *FileHostUploader) completeChunkedUpload(
+	file *os.File,
+	total, chunkBytes int64,
+	key string,
+	startResp *fileHostChunkedStartResp,
+	sentBytes *int64,
+	progress ProgressFunc,
+) (string, error) {
+	completeURL := fmt.Sprintf("%s/uploads/chunked/%s/complete", fileHostAPIBase, url.PathEscape(startResp.UploadID))
+
+	for round := 0; round < 3; round++ {
+		ctx, cancel := context.WithTimeout(context.Background(), fileHostAPITimeout)
+		req, err := http.NewRequestWithContext(ctx, "POST", completeURL, http.NoBody)
+		if err != nil {
+			cancel()
+			return "", fmt.Errorf("create chunked complete request: %w", err)
+		}
+		req.Header.Set("X-API-Key", key)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", defaultUserAgent)
+
+		resp, err := u.client.Do(req)
+		if err != nil {
+			cancel()
+			if round < 2 {
+				time.Sleep(fileHostRetryWait(round+1, ""))
+				continue
+			}
+			return "", fmt.Errorf("complete chunked upload: %w", err)
+		}
+
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode == http.StatusNotFound {
+			return "", errFileHostChunkSessionExpired
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			err := fileHostParseChunkError("complete chunked upload", resp.StatusCode, bodyBytes, resp.Header)
+			if round < 2 && !isFileHostQuotaError(err) {
+				time.Sleep(fileHostRetryWait(round+1, resp.Header.Get("Retry-After")))
+				continue
+			}
+			return "", err
+		}
+
+		var completeResp fileHostChunkedCompleteResp
+		if err := json.Unmarshal(bodyBytes, &completeResp); err != nil {
+			if resp.StatusCode >= 400 {
+				return "", fileHostParseChunkError("complete chunked upload", resp.StatusCode, bodyBytes, resp.Header)
+			}
+			return "", fmt.Errorf("decode chunked complete response: %w", err)
+		}
+
+		if resp.StatusCode == http.StatusConflict && len(completeResp.Missing) > 0 && round < 2 {
+			if err := u.uploadMissingChunks(file, total, chunkBytes, key, startResp, completeResp.Missing, sentBytes, progress); err != nil {
+				return "", err
+			}
+			continue
+		}
+
+		if resp.StatusCode >= 400 || completeResp.Status != "ok" {
+			return "", fileHostParseChunkError("complete chunked upload", resp.StatusCode, bodyBytes, resp.Header)
+		}
+
+		code := completeResp.resolvedCode()
+		if code == "" {
+			return "", fmt.Errorf("complete chunked upload: no file code in response: %s", snippet(bodyBytes))
+		}
+		if progress != nil {
+			progress("FileHost", total, total)
+		}
+		return fileHostViewBase + "/v/" + code, nil
+	}
+
+	return "", fmt.Errorf("complete chunked upload: missing chunks persisted across retries")
 }

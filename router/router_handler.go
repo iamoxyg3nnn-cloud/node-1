@@ -1433,7 +1433,8 @@ func embedURLForHostLink(host, link string) string {
 		}
 		return link
 	}
-	if strings.Contains(normalizedHost, "gofile") || strings.Contains(normalizedLink, "gofile.io/") {
+	if strings.Contains(normalizedHost, "gofile") || strings.Contains(normalizedLink, "gofile.io/") ||
+		strings.Contains(normalizedHost, "vikingfile") || strings.Contains(normalizedLink, "vikingfile.com/") {
 		return ""
 	}
 	return ""
@@ -1495,7 +1496,8 @@ func videoURLForHostLink(host, link string) string {
 			return "https://filehost.net/e/" + code
 		}
 		return link
-	case strings.Contains(normalizedHost, "gofile") || strings.Contains(normalizedLink, "gofile.io/"):
+	case strings.Contains(normalizedHost, "gofile") || strings.Contains(normalizedLink, "gofile.io/") ||
+		strings.Contains(normalizedHost, "vikingfile") || strings.Contains(normalizedLink, "vikingfile.com/"):
 		return ""
 	default:
 		return ""

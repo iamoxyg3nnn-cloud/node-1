@@ -686,7 +686,11 @@ func (p *Pipeline) stageUploadVideos(ch *Channel) error {
 		results = deduplicateResults(results)
 		for _, r := range results {
 			if r.Error != nil {
-				ch.Error("upload: [%s] failed: %s", r.Host, r.Error.Error())
+				if uploader.IsPerFileSkipError(r.Error) {
+					ch.Info("upload: [%s] skipped: %s", r.Host, r.Error.Error())
+				} else {
+					ch.Error("upload: [%s] failed: %s", r.Host, r.Error.Error())
+				}
 			} else {
 				ch.Info("upload: [%s] done — %s", r.Host, r.DownloadLink)
 			}
@@ -713,7 +717,7 @@ func (p *Pipeline) stageUploadVideos(ch *Channel) error {
 	{
 		failedHosts := map[string]bool{}
 		for _, r := range results {
-			if r.Error != nil {
+			if r.Error != nil && !uploader.IsPerFileSkipError(r.Error) {
 				failedHosts[r.Host] = true
 			}
 		}

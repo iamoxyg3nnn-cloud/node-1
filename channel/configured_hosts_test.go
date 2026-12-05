@@ -69,9 +69,12 @@ func TestConfiguredUploadHostsOnlyGoFile(t *testing.T) {
 	if !has("GoFile") {
 		t.Fatalf("GoFile missing; got %v", hosts)
 	}
-	// AnonMP4 is always available with no auth required
+	// GoFile, AnonMP4, and VikingFile are always available with no auth required
 	if !has("AnonMP4") {
 		t.Fatalf("expected always-available host AnonMP4 missing; got %v", hosts)
+	}
+	if !has("VikingFile") {
+		t.Fatalf("expected always-available host VikingFile missing; got %v", hosts)
 	}
 }
 

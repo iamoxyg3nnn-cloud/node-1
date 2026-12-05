@@ -5,6 +5,7 @@ import "testing"
 func TestBuildHostPlayersGeneratesEmbeds(t *testing.T) {
 	players := buildHostPlayers(map[string]string{
 		"GoFile":     "https://gofile.io/d/example",
+		"VikingFile": "https://vikingfile.com/f/example123",
 		"VOE.sx":     "https://voe.sx/abc123",
 		"Streamtape": "https://streamtape.com/e/AbCdEf1234/",
 	})
@@ -19,6 +20,12 @@ func TestBuildHostPlayersGeneratesEmbeds(t *testing.T) {
 	}
 	if got := byHost["GoFile"].VideoURL; got != "" {
 		t.Fatalf("GoFile video URL = %q", got)
+	}
+	if got := byHost["VikingFile"].EmbedURL; got != "" {
+		t.Fatalf("VikingFile embed URL = %q", got)
+	}
+	if got := byHost["VikingFile"].VideoURL; got != "" {
+		t.Fatalf("VikingFile video URL = %q", got)
 	}
 	if got := byHost["VOE.sx"].EmbedURL; got != "https://voe.sx/e/abc123" {
 		t.Fatalf("VOE embed URL = %q", got)

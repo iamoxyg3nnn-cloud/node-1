@@ -114,6 +114,7 @@ type MultiHostUploader struct {
 	dropload      *DroploadUploader
 	filehost      *FileHostUploader
 	anonmp4       *AnonMP4Uploader
+	vikingfile    *VikingFileUploader
 	log           Logger
 	hostInitOnce  sync.Once
 	hosts         map[string]uploaderFunc // host name -> upload function, lazy-init
@@ -483,6 +484,10 @@ func (m *MultiHostUploader) initHosts() {
 		if m.anonmp4 != nil && !isGloballyDisabled("AnonMP4") {
 			m.hosts["AnonMP4"] = m.anonmp4.UploadWithProgress
 		}
+		// VikingFile: always available (no API key required)
+		if m.vikingfile != nil && !isGloballyDisabled("VikingFile") {
+			m.hosts["VikingFile"] = m.vikingfile.UploadWithProgress
+		}
 	})
 }
 
@@ -502,6 +507,7 @@ func NewMultiHostUploader(voeSXAPIKey, streamtapeLogin, streamtapeKey, mixdropEm
 		dropload:   NewDroploadUploader(droploadKey),
 		filehost:   NewFileHostUploader(fileHostKey),
 		anonmp4:    NewAnonMP4Uploader(),
+		vikingfile: NewVikingFileUploader(),
 		log:        log,
 	}
 }
