@@ -7,6 +7,7 @@ import (
 	"html/template"
 	"io"
 	"log"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"github.com/teacat/chaturbate-dvr/channel"
@@ -1201,33 +1203,7 @@ func VideoDetail(c *gin.Context) {
 				}
 			}
 		}
-		// Build same-channel recommendations directly from recordings DB
-		// (avoids a full filesystem walk + Supabase scan via scanVideos())
-		if db != nil {
-			if chanData, ok := db.Channels[username]; ok {
-				for _, rec := range chanData.Recordings {
-					if rec.Filename == filename {
-						continue
-					}
-					related = append(related, RecordingEntry{
-						Filename:     rec.Filename,
-						Timestamp:    rec.Timestamp,
-						RoomTitle:    rec.RoomTitle,
-						Tags:         rec.Tags,
-						Viewers:      rec.Viewers,
-						Resolution:   rec.Resolution,
-						Framerate:    rec.Framerate,
-						ThumbnailURL: rec.ThumbnailURL,
-						SpriteURL:    rec.SpriteURL,
-						PreviewURL:   rec.PreviewURL,
-						EndReason:    rec.EndReason,
-					})
-					if len(related) >= 8 {
-						break
-					}
-				}
-			}
-		}
+		related = buildRelatedVideos(db, username, filename, tags, roomTitle, gender)
 	}
 
 	// If file is not on disk AND not in DB, redirect
@@ -1344,6 +1320,168 @@ func VideoDetail(c *gin.Context) {
 func isStreamtapeLink(u string) bool {
 	u = strings.ToLower(strings.TrimSpace(u))
 	return strings.HasPrefix(u, "https://streamtape.com/") || strings.Contains(u, "streamtape.com/")
+}
+
+// ── Related-video recommendations ──
+
+// recStopwords are filler words ignored when tokenizing room titles.
+var recStopwords = map[string]bool{
+	"the": true, "and": true, "for": true, "with": true, "this": true,
+	"that": true, "from": true, "have": true, "has": true, "was": true,
+	"were": true, "are": true, "you": true, "your": true, "she": true,
+	"her": true, "his": true, "him": true, "they": true, "them": true,
+	"its": true, "not": true, "but": true, "all": true, "can": true,
+	"will": true, "who": true, "why": true, "how": true, "what": true,
+	"when": true, "where": true, "get": true, "got": true, "out": true,
+	"off": true, "new": true, "now": true, "one": true, "two": true,
+	"our": true, "ago": true, "live": true,
+	"video": true, "recording": true,
+}
+
+// buildRelatedVideos picks cross-channel recommendations for the video page
+// using content-based scoring over the recordings DB (no per-user watch
+// history needed):
+//
+//   - tag overlap: Jaccard similarity between the tag sets (weight 0.50)
+//   - title similarity: Jaccard overlap of room-title word tokens (weight 0.30)
+//   - recency: exponential decay with a ~90-day half-life (weight 0.15)
+//   - same-gender affinity (weight 0.05)
+//
+// Recordings from the same performer are always excluded. When the seed video
+// has too little metadata to fill the grid, the remainder is filled with the
+// newest other-channel recordings; only when the DB holds a single channel do
+// we fall back to same-performer recordings so the section is not empty.
+func buildRelatedVideos(db *RecordingsDB, username, filename string, seedTags []string, seedTitle, gender string) []RecordingEntry {
+	if db == nil {
+		return nil
+	}
+	seedTokens := titleTokens(seedTitle)
+	type scored struct {
+		rec   *RecordingEntry
+		score float64
+	}
+	var candidates []scored
+	now := time.Now().UTC()
+	for name, chanData := range db.Channels {
+		if name == username {
+			continue
+		}
+		for _, rec := range chanData.Recordings {
+			if rec.Filename == filename {
+				continue
+			}
+			score := 0.5*jaccard(seedTags, rec.Tags) +
+				0.3*jaccard(seedTokens, titleTokens(rec.RoomTitle))
+			if t, err := time.Parse("2006-01-02T15:04:05Z", rec.Timestamp); err == nil {
+				age := now.Sub(t).Hours() / 24
+				if age < 0 {
+					age = 0
+				}
+				score += 0.15 * math.Exp(-age/90)
+			}
+			if gender != "" && chanData.Gender == gender {
+				score += 0.05
+			}
+			candidates = append(candidates, scored{rec: rec, score: score})
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].score > candidates[j].score })
+
+	picked := make([]RecordingEntry, 0, 8)
+	seen := map[string]bool{filename: true}
+	addRec := func(rec *RecordingEntry) {
+		if seen[rec.Filename] || len(picked) >= 8 {
+			return
+		}
+		seen[rec.Filename] = true
+		picked = append(picked, RecordingEntry{
+			Filename:     rec.Filename,
+			Timestamp:    rec.Timestamp,
+			RoomTitle:    rec.RoomTitle,
+			Tags:         rec.Tags,
+			Viewers:      rec.Viewers,
+			Resolution:   rec.Resolution,
+			Framerate:    rec.Framerate,
+			ThumbnailURL: rec.ThumbnailURL,
+			SpriteURL:    rec.SpriteURL,
+			PreviewURL:   rec.PreviewURL,
+			EndReason:    rec.EndReason,
+		})
+	}
+	for _, c := range candidates {
+		if c.score < 0.02 || len(picked) >= 8 {
+			break
+		}
+		addRec(c.rec)
+	}
+	// Fill the remainder with the newest other-channel recordings.
+	if len(picked) < 8 {
+		byRecency := make([]scored, len(candidates))
+		copy(byRecency, candidates)
+		sort.SliceStable(byRecency, func(i, j int) bool { return byRecency[i].rec.Timestamp > byRecency[j].rec.Timestamp })
+		for _, c := range byRecency {
+			addRec(c.rec)
+		}
+	}
+	// Single-channel DB: fall back to same-performer recordings so the
+	// related section is not empty.
+	if len(picked) == 0 {
+		if chanData, ok := db.Channels[username]; ok {
+			for _, rec := range chanData.Recordings {
+				addRec(rec)
+			}
+		}
+	}
+	return picked
+}
+
+// jaccard returns the Jaccard similarity of two token/tag lists (0..1).
+func jaccard(a, b []string) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	setA := make(map[string]struct{}, len(a))
+	for _, s := range a {
+		setA[normRecToken(s)] = struct{}{}
+	}
+	setB := make(map[string]struct{}, len(b))
+	for _, s := range b {
+		setB[normRecToken(s)] = struct{}{}
+	}
+	inter := 0
+	for t := range setB {
+		if _, ok := setA[t]; ok {
+			inter++
+		}
+	}
+	union := len(setA) + len(setB) - inter
+	if union <= 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
+}
+
+// titleTokens splits a room title into unique lowercase word tokens,
+// dropping punctuation, very short words and stopwords.
+func titleTokens(title string) []string {
+	parts := strings.FieldsFunc(strings.ToLower(title), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	tokens := make([]string, 0, len(parts))
+	seen := map[string]bool{}
+	for _, p := range parts {
+		if len(p) < 3 || recStopwords[p] || seen[p] {
+			continue
+		}
+		seen[p] = true
+		tokens = append(tokens, p)
+	}
+	return tokens
+}
+
+// normRecToken lowercases and trims a tag or token for comparison.
+func normRecToken(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
 }
 
 func buildHostPlayers(links map[string]string) []hostPlayer {
