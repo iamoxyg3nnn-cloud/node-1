@@ -1,6 +1,7 @@
 package uploader
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -309,5 +310,36 @@ func TestAnonMP4ScrapesClientTokenAndFailsFastOnEmpty200(t *testing.T) {
 	}
 	if len(tokens) != 1 || tokens[0] != "scraped_token_1234567890" {
 		t.Fatalf("second upload tokens = %v, want [scraped_token_1234567890]", tokens)
+	}
+}
+
+// TestAnonMP4NodeResponseStatusShapes pins both encodings /get-upload-node has
+// shipped for "status": the original bool and the newer string form (Dec 2026)
+// that made every node assignment fail with a json unmarshal type error.
+func TestAnonMP4NodeResponseStatusShapes(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"bool true", `{"status":true,"node_id":"n1","upload_url":"https://u","node_token":"t"}`, true},
+		{"bool false", `{"status":false,"message":"invalid client_token"}`, false},
+		{"string success", `{"status":"success","node_id":"n1","upload_url":"https://u","node_token":"t"}`, true},
+		{"string error", `{"status":"error","message":"Upload server not available currently."}`, false},
+		{"string upper ok", `{"status":"OK","node_id":"n1","upload_url":"https://u","node_token":"t"}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got anonmp4NodeResponse
+			if err := json.Unmarshal([]byte(tc.body), &got); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if bool(got.Status) != tc.want {
+				t.Errorf("status = %v, want %v", bool(got.Status), tc.want)
+			}
+			if !tc.want && tc.name == "string error" && got.Message != "Upload server not available currently." {
+				t.Errorf("message = %q, want the upstream reason preserved", got.Message)
+			}
+		})
 	}
 }

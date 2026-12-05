@@ -140,13 +140,31 @@ func NewAnonMP4Uploader() *AnonMP4Uploader {
 	}
 }
 
+// anonMP4Status decodes /get-upload-node's "status" field, which the site has
+// shipped in two shapes: the original JSON bool (true/false) and, since
+// Dec 2026, a string ("success"/"error"/"ok"/"true"/"false"). A plain bool
+// field made every upload die at parse time with "cannot unmarshal string into
+// Go struct field anonmp4NodeResponse.status of type bool".
+type anonMP4Status bool
+
+func (s *anonMP4Status) UnmarshalJSON(b []byte) error {
+	raw := strings.Trim(strings.TrimSpace(string(b)), `"`)
+	switch strings.ToLower(raw) {
+	case "true", "success", "ok", "1":
+		*s = true
+	default:
+		*s = false
+	}
+	return nil
+}
+
 // anonmp4NodeResponse is the JSON returned by /get-upload-node
 type anonmp4NodeResponse struct {
-	Status    bool   `json:"status"`
-	NodeID    string `json:"node_id"`
-	UploadURL string `json:"upload_url"`
-	NodeToken string `json:"node_token"`
-	Message   string `json:"message"`
+	Status    anonMP4Status `json:"status"`
+	NodeID    string        `json:"node_id"`
+	UploadURL string        `json:"upload_url"`
+	NodeToken string        `json:"node_token"`
+	Message   string        `json:"message"`
 }
 
 // anonmp4RejectedError marks a functional rejection (bad client_token, non-
@@ -460,7 +478,7 @@ func (u *AnonMP4Uploader) assignUploadNodeWithToken(fileName, clientToken string
 	if err := json.Unmarshal(raw, &node); err != nil {
 		return nil, fmt.Errorf("parse response: %w", err)
 	}
-	if !node.Status || node.UploadURL == "" || node.NodeToken == "" {
+	if !bool(node.Status) || node.UploadURL == "" || node.NodeToken == "" {
 		msg := node.Message
 		if msg == "" {
 			msg = "node assignment returned no upload_url"
