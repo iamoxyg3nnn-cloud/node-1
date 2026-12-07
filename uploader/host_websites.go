@@ -27,6 +27,8 @@ var hostWebsites = map[string]string{
 	"GoFile":     "https://gofile.io",
 	"AnonMP4":    "https://anonmp4.to",
 	"VikingFile": "https://vikingfile.com",
+	"FileDitch":  "https://new.fileditch.com",
+	"Streamain":  "https://streamain.com",
 	// image hosts
 	"Catbox":    "https://catbox.moe",
 	"ImgBB":     "https://imgbb.com",

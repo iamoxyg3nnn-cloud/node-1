@@ -115,6 +115,8 @@ type MultiHostUploader struct {
 	filehost      *FileHostUploader
 	anonmp4       *AnonMP4Uploader
 	vikingfile    *VikingFileUploader
+	fileditch     *FileDitchUploader
+	streamain     *StreamainUploader
 	log           Logger
 	hostInitOnce  sync.Once
 	hosts         map[string]uploaderFunc // host name -> upload function, lazy-init
@@ -488,6 +490,14 @@ func (m *MultiHostUploader) initHosts() {
 		if m.vikingfile != nil && !isGloballyDisabled("VikingFile") {
 			m.hosts["VikingFile"] = m.vikingfile.UploadWithProgress
 		}
+		// FileDitch: always available (no API key required)
+		if m.fileditch != nil && !isGloballyDisabled("FileDitch") {
+			m.hosts["FileDitch"] = m.fileditch.UploadWithProgress
+		}
+		// Streamain: always available (no API key required)
+		if m.streamain != nil && !isGloballyDisabled("Streamain") {
+			m.hosts["Streamain"] = m.streamain.UploadWithProgress
+		}
 	})
 }
 
@@ -508,6 +518,8 @@ func NewMultiHostUploader(voeSXAPIKey, streamtapeLogin, streamtapeKey, mixdropEm
 		filehost:   NewFileHostUploader(fileHostKey),
 		anonmp4:    NewAnonMP4Uploader(),
 		vikingfile: NewVikingFileUploader(),
+		fileditch:  NewFileDitchUploader(),
+		streamain:  NewStreamainUploader(),
 		log:        log,
 	}
 }
@@ -569,6 +581,12 @@ func isFailFastError(err error) bool {
 		// when uploading with the shared guest key) are account-level and will
 		// not resolve on retry — bail so the next host in the chain is tried.
 		strings.Contains(msg, "http 403") ||
+		// A rejected image-host token (ImgChest's "token rejected (http 401
+		// unauthenticated)") is account-level too: every image would re-upload
+		// itself three times against a credential that cannot work.
+		strings.Contains(msg, "http 401") ||
+		strings.Contains(msg, "token rejected") ||
+		strings.Contains(msg, "unauthenticated") ||
 		strings.Contains(msg, "requires authentication") ||
 		strings.Contains(msg, "access denied") ||
 		strings.Contains(msg, "forbidden")

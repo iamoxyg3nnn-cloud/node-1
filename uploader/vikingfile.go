@@ -65,13 +65,48 @@ type vikingFileUploadURLResponse struct {
 	Message     string   `json:"message"`
 }
 
+// vikingFileInt64 accepts a JSON number that the API may instead encode as a
+// quoted string. VikingFile's complete-upload response returns size as e.g.
+// "12345", which made every upload fail at the final step with
+// `cannot unmarshal string into Go struct field ...size of type int64`.
+type vikingFileInt64 int64
+
+func (n *vikingFileInt64) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*n = 0
+		return nil
+	}
+	if strings.HasPrefix(s, `"`) {
+		var quoted string
+		if err := json.Unmarshal(data, &quoted); err != nil {
+			return err
+		}
+		s = strings.TrimSpace(quoted)
+	}
+	if s == "" {
+		*n = 0
+		return nil
+	}
+	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
+		*n = vikingFileInt64(v)
+		return nil
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return fmt.Errorf("invalid integer %q: %w", s, err)
+	}
+	*n = vikingFileInt64(f)
+	return nil
+}
+
 type vikingFileCompleteResponse struct {
-	Name    string `json:"name"`
-	Size    int64  `json:"size"`
-	Hash    string `json:"hash"`
-	URL     string `json:"url"`
-	Error   string `json:"error"`
-	Message string `json:"message"`
+	Name    string          `json:"name"`
+	Size    vikingFileInt64 `json:"size"`
+	Hash    string          `json:"hash"`
+	URL     string          `json:"url"`
+	Error   string          `json:"error"`
+	Message string          `json:"message"`
 }
 
 // Upload uploads a file anonymously to VikingFile and returns its public watch/download URL.

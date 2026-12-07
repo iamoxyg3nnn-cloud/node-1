@@ -409,6 +409,7 @@ var probeFuncs = map[string]func(Cred) uploader.ProbeResult{
 	"Upload18":   func(c Cred) uploader.ProbeResult { return uploader.VerifyUpload18(c.Key) },
 	"Dropload":   func(c Cred) uploader.ProbeResult { return uploader.VerifyDropload(c.Key) },
 	"FileHost":   func(c Cred) uploader.ProbeResult { return uploader.VerifyFileHost(c.Key) },
+	"ImgChest":   func(c Cred) uploader.ProbeResult { return uploader.VerifyImgChest(c.Key) },
 }
 
 // probeOne checks a single credential against its host API and records the

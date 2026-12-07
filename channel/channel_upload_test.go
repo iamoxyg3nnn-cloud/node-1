@@ -13,6 +13,9 @@ func TestEmbedURLFromLink(t *testing.T) {
 		{"DoodStream", "https://dood.to/e/xyz789", "https://dood.to/e/xyz789"},
 		{"VOE.sx", "https://voe.sx/abc123", "https://voe.sx/e/abc123"},
 		{"Upload18", "https://upload18.to/play/index/cd90ffd5ba95", "https://upload18.to/play/index/cd90ffd5ba95"},
+		// VikingFile's only embeddable URL is its own "/f/{hash}" file page.
+		{"VikingFile", "https://vikingfile.com/f/wR3fvsPvHJ", "https://vikingfile.com/f/wR3fvsPvHJ"},
+		{"VikingFile", "https://vik1ngf1le.online/f/wR3fvsPvHJ", "https://vikingfile.com/f/wR3fvsPvHJ"},
 		{"LuluStream", "", ""},
 	}
 	for _, cse := range cases {

@@ -1,6 +1,7 @@
 package uploader
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -88,5 +89,108 @@ func TestStreamtapeHTMLErrorPage200(t *testing.T) {
 	}
 	if isUploadAuthError(err) {
 		t.Fatalf("HTML outage page must not be classified as auth error: %v", err)
+	}
+}
+
+// TestStreamtapeFolderFullRotatesToNextAccount covers the live rejection
+// `get upload URL: API error 400: This folder is full of videos, cannot
+// continue`: a full folder is account-level capacity, so a multi-account ring
+// must rotate instead of failing the whole host on the first account.
+func TestStreamtapeFolderFullRotatesToNextAccount(t *testing.T) {
+	var logins []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		login := r.URL.Query().Get("login")
+		logins = append(logins, login)
+		w.Header().Set("Content-Type", "application/json")
+		if login == "l1" {
+			json.NewEncoder(w).Encode(map[string]any{
+				"status": 400,
+				"msg":    "This folder is full of videos, cannot continue",
+			})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"status": 200,
+			"result": map[string]any{"url": "https://upload.example/" + login},
+		})
+	}))
+	defer ts.Close()
+
+	oldBase := streamtapeAPIBase
+	streamtapeAPIBase = ts.URL
+	defer func() { streamtapeAPIBase = oldBase }()
+
+	t.Setenv("STREAMTAPE_CREDS", "")
+	u := NewStreamtapeUploader("l1,l2", "k1,k2")
+	u.client = ts.Client()
+
+	got, err := u.getUploadURL()
+	if err != nil {
+		t.Fatalf("expected rotation past the full account, got error: %v", err)
+	}
+	if got != "https://upload.example/l2" {
+		t.Fatalf("upload URL = %q, want the second account", got)
+	}
+	if len(logins) != 2 || logins[0] != "l1" || logins[1] != "l2" {
+		t.Fatalf("logins tried = %v, want [l1 l2]", logins)
+	}
+}
+
+// TestStreamtapeFolderFullSingleAccountIsAccountDisabled ensures the error
+// wording reaches the account-level classifier so the caller disables the host
+// fleet-wide instead of retrying every remaining file against the full folder.
+func TestStreamtapeFolderFullSingleAccountIsAccountDisabled(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"status": 400,
+			"msg":    "This folder is full of videos, cannot continue",
+		})
+	}))
+	defer ts.Close()
+
+	oldBase := streamtapeAPIBase
+	streamtapeAPIBase = ts.URL
+	defer func() { streamtapeAPIBase = oldBase }()
+
+	t.Setenv("STREAMTAPE_CREDS", "")
+	u := NewStreamtapeUploader("l1", "k1")
+	u.client = ts.Client()
+
+	_, err := u.getUploadURL()
+	if err == nil {
+		t.Fatal("expected error from a full-folder account")
+	}
+	if !isStreamtapeFolderFull(err) {
+		t.Fatalf("error not recognised as folder full: %v", err)
+	}
+	if !isAccountDisabledError(err) {
+		t.Fatalf("folder full must disable the account fleet-wide: %v", err)
+	}
+}
+
+// TestNewStreamtapeUploaderEmptyPairStaysEmpty pins the regression behind the
+// fleet's "API error 403: Authentication failed" noise: when the central key
+// store clears Streamtape (operator deleted the last account), the constructor
+// used to synthesize a ":" credential, so the host still looked configured and
+// every file burned an attempt against an empty login/key.
+func TestNewStreamtapeUploaderEmptyPairStaysEmpty(t *testing.T) {
+	t.Setenv("STREAMTAPE_CREDS", "")
+	for _, pair := range [][2]string{{"", ""}, {"   ", "\t"}, {",", ","}} {
+		u := NewStreamtapeUploader(pair[0], pair[1])
+		if got := u.creds.count(); got != 0 {
+			t.Fatalf("NewStreamtapeUploader(%q,%q) ring count = %d, want 0 (host must not be registered)", pair[0], pair[1], got)
+		}
+	}
+}
+
+// TestNewStreamtapeUploaderHalfPairStillReported keeps the original intent of
+// the fallback: a half-configured pair must still reach the API so the operator
+// sees an authentication failure instead of silence.
+func TestNewStreamtapeUploaderHalfPairStillReported(t *testing.T) {
+	t.Setenv("STREAMTAPE_CREDS", "")
+	u := NewStreamtapeUploader("l1", "")
+	if got := u.creds.count(); got != 1 {
+		t.Fatalf("half pair ring count = %d, want 1", got)
 	}
 }

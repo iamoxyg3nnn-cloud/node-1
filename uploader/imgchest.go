@@ -137,6 +137,11 @@ func (u *ImgChestUploader) uploadOnce(filePath string) (string, error) {
 	req.ContentLength = totalLen
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Authorization", "Bearer "+u.token)
+	// Without this ImgChest redirects a rejected token to /login and answers
+	// with an HTML page (which surfaced as "parse response: invalid character
+	// '<'" across the fleet). Asking for JSON makes it answer 401 with a real
+	// reason instead, so a dead token is named as a dead token.
+	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", defaultUserAgent)
 
 	resp, err := u.client.Do(req)
@@ -154,8 +159,18 @@ func (u *ImgChestUploader) uploadOnce(filePath string) (string, error) {
 		return "", fmt.Errorf("imgchest: rate limited (HTTP 429)")
 	}
 
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return "", imgChestAuthError(resp.StatusCode, raw)
+	}
+
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("imgchest: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+
+	// Belt and braces: even a 200 can be the /login page when the redirect was
+	// followed, so never hand a non-JSON body to the decoder as "parse error".
+	if looksLikeImgChestLoginPage(raw) {
+		return "", imgChestAuthError(resp.StatusCode, raw)
 	}
 
 	var result imgChestResponse
@@ -184,6 +199,37 @@ func (u *ImgChestUploader) uploadOnce(filePath string) (string, error) {
 	return imageURL, nil
 }
 
+// imgChestAuthError builds the fail-fast error for a rejected personal access
+// token. The wording carries "http 401" / "unauthenticated" so
+// isFailFastError stops the 3-attempt retry loop instead of re-uploading the
+// same image against a credential that cannot work.
+func imgChestAuthError(code int, raw []byte) error {
+	body := strings.TrimSpace(string(raw))
+	if looksLikeImgChestLoginPage(raw) {
+		return fmt.Errorf("imgchest: token rejected (http 401 unauthenticated): host served its login page instead of the API — rotate IMGCHEST_TOKEN")
+	}
+	if len(body) > 200 {
+		body = body[:200]
+	}
+	return fmt.Errorf("imgchest: token rejected (http %d unauthenticated): %s — rotate IMGCHEST_TOKEN", code, body)
+}
+
+// looksLikeImgChestLoginPage reports whether a response is ImgChest's HTML
+// login/redirect page rather than the API's JSON. The redirect is followed by
+// the default client, so the HTML lands with a 200 and used to be reported as
+// a JSON parse failure.
+func looksLikeImgChestLoginPage(raw []byte) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return false
+	}
+	if !strings.HasPrefix(trimmed, "<") {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	return strings.Contains(low, "/login") || strings.Contains(low, "<!doctype html") || strings.Contains(low, "<html")
+}
+
 // isImgChestStorageFull reports whether the error is ImgChest's account-level
 // storage quota rejection (captured live across the fleet 2026-10-20):
 //
@@ -202,4 +248,52 @@ func isImgChestStorageFull(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "storage") &&
 		(strings.Contains(msg, "of your") || strings.Contains(msg, "you've used"))
+}
+
+// VerifyImgChest checks an ImgChest personal access token without creating a
+// post.  ImgChest authenticates before it validates the multipart body, so an
+// empty POST is a safe probe: 401/403 means the token is dead, a 2xx or a 4xx
+// validation error means it authenticated.  (A real upload round-trip would
+// leave a stray post on the operator's account on every sweep, which is why
+// this host probes the auth boundary rather than uploading a probe image.)
+func VerifyImgChest(token string) ProbeResult {
+	if strings.TrimSpace(token) == "" {
+		return ProbeResult{Rejected: true, Message: "no token configured"}
+	}
+
+	req, err := http.NewRequest(http.MethodPost, imgChestAPIBase, http.NoBody)
+	if err != nil {
+		return ProbeResult{Message: fmt.Sprintf("create request: %v", err)}
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", defaultUserAgent)
+
+	resp, err := probeHTTPClient.Do(req)
+	if err != nil {
+		return ProbeResult{Message: probeErrText(err)}
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	body := strings.TrimSpace(string(raw))
+	if len(body) > 200 {
+		body = body[:200]
+	}
+
+	switch {
+	case isImgChestStorageFull(fmt.Errorf("%s", body)):
+		return ProbeResult{Quota: true, Message: "storage quota full: " + body}
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return ProbeResult{Rejected: true, Message: fmt.Sprintf("token rejected (HTTP %d): %s", resp.StatusCode, body)}
+	case looksLikeImgChestLoginPage(raw):
+		return ProbeResult{Rejected: true, Message: "token rejected: host served its login page instead of the API"}
+	case resp.StatusCode >= 500:
+		// Host-side fault: never a verdict on the credential.
+		return ProbeResult{Message: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, body)}
+	default:
+		// 2xx (unexpected but fine) or 4xx validation ("no images") both prove
+		// the bearer token was accepted.
+		return ProbeResult{OK: true, Message: "token accepted"}
+	}
 }

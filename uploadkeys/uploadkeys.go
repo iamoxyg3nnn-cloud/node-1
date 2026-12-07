@@ -184,7 +184,7 @@ var hostSpecs = []hostSpec{
 		set: func(s *Set, v []Cred) { s.ImgPile = v },
 	},
 	{
-		name: "ImgChest", label: "ImgChest", probeable: false, fields: []string{"key"},
+		name: "ImgChest", label: "ImgChest", probeable: true, fields: []string{"key"},
 		get: func(s *Set) []Cred { return s.ImgChest },
 		set: func(s *Set, v []Cred) { s.ImgChest = v },
 	},

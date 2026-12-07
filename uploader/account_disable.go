@@ -45,6 +45,9 @@ func isAccountDisabledError(err error) bool {
 		"quota exceeded",
 		"insufficient storage",
 		"over capacity",
+		"folder is full",
+		"folder full",
+		"full of videos",
 		// account-level bans / locks
 		"account banned",
 		"account suspended",

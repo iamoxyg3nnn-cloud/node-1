@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -147,5 +149,99 @@ func TestImgChestUnconfiguredTokenIsNotAnHTTPCall(t *testing.T) {
 	}
 	if isHostTimedOut("ImgChest") {
 		t.Error("a missing token must not disable the host")
+	}
+}
+
+// TestImgChestTokenRejectionIsFailFast covers the live fleet failure of
+// 2026-12-07: a dead ImgChest token makes the host redirect to /login, so the
+// client received an HTML page and reported "parse response: invalid character
+// '<'" three times per image instead of naming the cause.
+func TestImgChestTokenRejectionIsFailFast(t *testing.T) {
+	var hits int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		if r.Header.Get("Accept") != "application/json" {
+			// Legacy behaviour: redirect to the login page (HTML body, 302→/login→200).
+			http.Redirect(w, r, "/login", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte(`{"message":"Unauthenticated."}`))
+	}))
+	defer ts.Close()
+
+	oldBase := imgChestAPIBase
+	imgChestAPIBase = ts.URL
+	defer func() { imgChestAPIBase = oldBase }()
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "probe.jpg")
+	if err := os.WriteFile(file, []byte("jpegbytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	u := NewImgChestUploader()
+	u.token = "dead-token"
+	u.client = ts.Client()
+
+	_, err := u.Upload(file)
+	if err == nil {
+		t.Fatal("expected the rejected token to fail the upload")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "token rejected") {
+		t.Fatalf("error should name the rejected token, got: %v", err)
+	}
+	if strings.Contains(msg, "parse response") {
+		t.Fatalf("a login page must not be reported as a JSON parse failure: %v", err)
+	}
+	if !isFailFastError(err) {
+		t.Fatalf("a dead token must be fail-fast (no 3× retry per image): %v", err)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("host hit %d times, want exactly 1 attempt", got)
+	}
+}
+
+// TestVerifyImgChest pins the probe verdicts: only an auth rejection is
+// "dead"; a validation error proves the token was accepted, and a 5xx is a
+// host fault that must never condemn a credential.
+func TestVerifyImgChest(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		body     string
+		ok       bool
+		rejected bool
+		quota    bool
+	}{
+		{"live unauth", http.StatusUnauthorized, `{"message":"Unauthenticated."}`, false, true, false},
+		{"forbidden", http.StatusForbidden, `{"message":"Forbidden"}`, false, true, false},
+		{"login page html", http.StatusOK, `<!DOCTYPE html><html><head><meta http-equiv="refresh" content="0;url='/login'"></head></html>`, false, true, false},
+		{"validation error means auth ok", http.StatusUnprocessableEntity, `{"message":"The images field is required."}`, true, false, false},
+		{"quota", http.StatusForbidden, imgChestQuotaBody403, false, false, true},
+		{"host fault", http.StatusBadGateway, `bad gateway`, false, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("Bearer") + r.Header.Get("Authorization"); !strings.Contains(got, "Bearer tok") {
+					t.Errorf("probe did not send the bearer token, auth header = %q", got)
+				}
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer ts.Close()
+
+			oldBase := imgChestAPIBase
+			imgChestAPIBase = ts.URL
+			defer func() { imgChestAPIBase = oldBase }()
+
+			res := VerifyImgChest("tok")
+			if res.OK != tc.ok || res.Rejected != tc.rejected || res.Quota != tc.quota {
+				t.Fatalf("VerifyImgChest = %+v, want ok=%v rejected=%v quota=%v", res, tc.ok, tc.rejected, tc.quota)
+			}
+		})
 	}
 }

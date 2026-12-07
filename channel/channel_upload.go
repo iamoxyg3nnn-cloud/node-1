@@ -46,6 +46,15 @@ func embedURLFromLink(host, link string) string {
 			return "https://upload18.to/play/index/" + code
 		}
 		return link
+	case "VikingFile", "vikingfile":
+		// VikingFile has no /e/ or /embed/ player: its own embed snippet is an
+		// iframe of the "/f/{hash}" file page, and the host rotates domains, so
+		// always rebuild the canonical URL from the hash.
+		code := strings.TrimSuffix(link[strings.LastIndex(link, "/")+1:], ".html")
+		if code != "" {
+			return "https://vikingfile.com/f/" + code
+		}
+		return link
 	}
 	return ""
 }

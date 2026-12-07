@@ -118,8 +118,7 @@ func TestVikingFileMultipartUploadSuccess(t *testing.T) {
 	}
 }
 
-func TestVikingFilePartRetryOn503(t *testing.T) {
-	var part1Calls int
+func TestVikingFilePartRetryOn503(t *testing.T) {	var part1Calls int
 	var mu sync.Mutex
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -178,5 +177,43 @@ func TestVikingFilePartRetryOn503(t *testing.T) {
 	}
 	if part1Calls != 2 {
 		t.Errorf("expected 2 attempts on part 1, got %d", part1Calls)
+	}
+}
+
+// TestVikingFileCompleteSizeAsString is the regression guard for the live
+// failure `complete upload: decode complete-upload response: json: cannot
+// unmarshal string into Go struct field vikingFileCompleteResponse.size of
+// type int64`. The API encodes size as a quoted string even though the
+// documented shape is a number.
+func TestVikingFileCompleteSizeAsString(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want int64
+	}{
+		{"quoted string", `{"name":"a.mp4","size":"4912345","hash":"abc123"}`, 4912345},
+		{"number", `{"name":"a.mp4","size":4912345,"hash":"abc123"}`, 4912345},
+		{"quoted float", `{"size":"4912345.0"}`, 4912345},
+		{"null", `{"size":null}`, 0},
+		{"empty string", `{"size":""}`, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out vikingFileCompleteResponse
+			if err := json.Unmarshal([]byte(tc.body), &out); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if int64(out.Size) != tc.want {
+				t.Errorf("size = %d, want %d", out.Size, tc.want)
+			}
+			if tc.want > 0 && out.Hash == "" && tc.name == "quoted string" {
+				t.Error("hash should still be parsed alongside the quoted size")
+			}
+		})
+	}
+
+	var out vikingFileCompleteResponse
+	if err := json.Unmarshal([]byte(`{"size":"not-a-number"}`), &out); err == nil {
+		t.Fatal("expected an error for a non-numeric size")
 	}
 }
