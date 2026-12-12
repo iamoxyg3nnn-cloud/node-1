@@ -97,6 +97,15 @@ func WarmupStripchat(ctx context.Context) {
 var cdnHostSuffixes = []string{
 	".doppiocdn.net",
 	".doppiocdn.com",
+}
+
+// mediaHostSuffixes lists CDN hosts that must present a browser TLS/HTTP2
+// fingerprint. MMCDN (Chaturbate's edge) started answering Go's default TLS
+// fingerprint with "403 w3: Forbidden" around 2026-12-11, while the identical
+// request over the httpcloak Chrome-146 fingerprint returns 200. These hosts
+// are tried through httpcloak first, then fall back to http.DefaultTransport
+// so a future CDN policy flip (or IP-specific block) cannot wedge recording.
+var mediaHostSuffixes = []string{
 	".live.mmcdn.com",
 }
 
@@ -126,6 +135,18 @@ func isDirectHost(host string) bool {
 	return false
 }
 
+// isMediaHost reports whether the host serves video playlists/segments that
+// need a browser TLS/HTTP2 fingerprint (see mediaHostSuffixes).
+func isMediaHost(host string) bool {
+	host = strings.ToLower(host)
+	for _, suffix := range mediaHostSuffixes {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 // shouldUseDefaultTransport reports whether a request should bypass the
 // httpcloak client and go straight through http.DefaultTransport.
 func shouldUseDefaultTransport(req *http.Request) bool {
@@ -133,9 +154,12 @@ func shouldUseDefaultTransport(req *http.Request) bool {
 }
 
 // RoundTrip implements http.RoundTripper. All connections are direct;
-// CDN/HTTP/Stripchat requests bypass the httpcloak client entirely.
+// HTTP hosts and most CDN requests bypass the httpcloak client entirely.
+// Media hosts are tried through httpcloak first (MMCDN rejects Go's default
+// TLS fingerprint with 403), with http.DefaultTransport as a fallback.
 func (t *httpcloakTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if shouldUseDefaultTransport(req) {
+	mediaHost := isMediaHost(req.URL.Host)
+	if shouldUseDefaultTransport(req) && !mediaHost {
 		return http.DefaultTransport.RoundTrip(req)
 	}
 
@@ -157,42 +181,63 @@ func (t *httpcloakTransport) RoundTrip(req *http.Request) (*http.Response, error
 		}
 	}
 
-	t.mu.Lock()
-	client := t.client
-	t.mu.Unlock()
+	roundTripCloak := func() (*http.Response, error) {
+		t.mu.Lock()
+		client := t.client
+		t.mu.Unlock()
 
-	cloakReq := &httpcloak.Request{
-		Method:  req.Method,
-		URL:     req.URL.String(),
-		Headers: req.Header,
-	}
-	if len(bodyBytes) > 0 {
-		cloakReq.Body = bytes.NewReader(bodyBytes)
-	}
+		cloakReq := &httpcloak.Request{
+			Method:  req.Method,
+			URL:     req.URL.String(),
+			Headers: req.Header,
+		}
+		if len(bodyBytes) > 0 {
+			cloakReq.Body = bytes.NewReader(bodyBytes)
+		}
 
-	cloakResp, err := client.Do(ctx, cloakReq)
-	if err != nil {
-		return nil, err
-	}
+		cloakResp, err := client.Do(ctx, cloakReq)
+		if err != nil {
+			return nil, err
+		}
 
-	body, bodyErr := cloakResp.Bytes()
-	if bodyErr != nil {
-		cloakResp.Close()
-		return nil, bodyErr
-	}
+		body, bodyErr := cloakResp.Bytes()
+		if bodyErr != nil {
+			cloakResp.Close()
+			return nil, bodyErr
+		}
 
-	resp := &http.Response{
-		StatusCode: cloakResp.StatusCode,
-		Header:     make(http.Header),
-		Body:       io.NopCloser(bytes.NewReader(body)),
-		Request:    req,
-	}
-	if cloakResp.Headers != nil {
-		for k, vs := range cloakResp.Headers {
-			for _, v := range vs {
-				resp.Header.Add(k, v)
+		resp := &http.Response{
+			StatusCode: cloakResp.StatusCode,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader(body)),
+			Request:    req,
+		}
+		if cloakResp.Headers != nil {
+			for k, vs := range cloakResp.Headers {
+				for _, v := range vs {
+					resp.Header.Add(k, v)
+				}
 			}
 		}
+		return resp, nil
 	}
-	return resp, nil
+
+	if !mediaHost {
+		return roundTripCloak()
+	}
+
+	resp, err := roundTripCloak()
+	if err == nil && resp.StatusCode != http.StatusForbidden {
+		return resp, nil
+	}
+	if resp != nil {
+		resp.Body.Close()
+	}
+
+	// Fallback: plain Go transport. Rebuild the body for the retry.
+	retryReq := req.Clone(ctx)
+	if len(bodyBytes) > 0 {
+		retryReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	}
+	return http.DefaultTransport.RoundTrip(retryReq)
 }

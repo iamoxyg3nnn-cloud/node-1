@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +32,10 @@ type scModelInfo struct {
 	Status             string `json:"status"`
 	IsLive             bool   `json:"isLive"`
 	IsOnline           bool   `json:"isOnline"`
+	// StreamName is populated on the legacy SSR page state. As of 2026-12 it no
+	// longer appears in the v2 cam object; there the stream identifier is the
+	// numeric model ID, so the v2 path fills this from the resolved ID.
+	StreamName         string `json:"streamName"`
 	BroadcastGender    string `json:"broadcastGender"`
 	Gender             string `json:"gender"`
 	PreviewUrlThumbBig string `json:"previewUrlThumbBig"`
@@ -56,10 +61,11 @@ type scPageState struct {
 		Model scModelInfo `json:"model"`
 	} `json:"viewCamBase"`
 	ViewCam struct {
-		StreamName  string            `json:"streamName"`
-		ViewServers map[string]string `json:"viewServers"`
-		IsCamActive bool              `json:"isCamActive"`
-		Topic       string            `json:"topic"`
+		StreamName     string            `json:"streamName"`
+		ViewServers    map[string]string `json:"viewServers"`
+		IsCamActive    bool              `json:"isCamActive"`
+		IsCamAvailable bool              `json:"isCamAvailable"`
+		Topic          string            `json:"topic"`
 	} `json:"viewCam"`
 }
 
@@ -230,6 +236,15 @@ func fetchStripchatV2API(ctx context.Context, req *internal.Req, username string
 	if state.ViewCamBase.Model.BroadcastGender == "" {
 		state.ViewCamBase.Model.BroadcastGender = resp.User.User.Gender
 	}
+	// Stripchat no longer returns a per-broadcast stream token in the cam
+	// object; the HLS path uses the numeric model ID (confirmed 2026-12:
+	// .../hls/<modelID>/master/<modelID>_auto.m3u8 returns 200 for a live
+	// public model). Prefer the model-ID fallback over the empty field, and
+	// mirror it onto the model object so the SSR and v2 paths agree.
+	if cam.StreamName == "" {
+		cam.StreamName = strconv.Itoa(modelID)
+	}
+	state.ViewCamBase.Model.StreamName = cam.StreamName
 	applyV2CamFields(state, &cam)
 
 	return state, statusCode, nil
@@ -244,6 +259,7 @@ func applyV2CamFields(state *scPageState, cam *scV2Cam) {
 	state.ViewCam.StreamName = cam.StreamName
 	state.ViewCam.ViewServers = cam.ViewServers
 	state.ViewCam.IsCamActive = cam.IsCamActive
+	state.ViewCam.IsCamAvailable = cam.IsCamAvailable
 	state.ViewCam.Topic = cam.Topic
 	if cam.PreviewURL != "" {
 		state.ViewCamBase.Model.PreviewUrlThumbBig = cam.PreviewURL
@@ -493,19 +509,28 @@ func (s *StripchatSite) FetchStream(ctx context.Context, req *internal.Req, user
 		MouflonPDKey: mouflonPDKey(),
 	}
 
-	// Model must be live and in a public show to record
+	// Model must be live and in a public show to record. As of 2026-12 the cam
+	// object reports isCamActive=false for every model (including live public
+	// ones); liveness now shows up as isCamAvailable. Offline models have
+	// status "off" with both flags false, while private/group-show models keep
+	// isLive=true but isCamAvailable=false and a non-public status.
 	if !m.IsOnline && !m.IsLive {
 		return info, internal.ErrChannelOffline
 	}
-	if !cam.IsCamActive {
+	if !cam.IsCamActive && !cam.IsCamAvailable {
 		return info, internal.ErrChannelOffline
 	}
 	if roomStatus != "public" {
 		return info, internal.ErrChannelOffline
 	}
 
-	// Build HLS URL from page-embedded stream data
+	// Build HLS URL from the model-embedded stream data. cam.StreamName carries
+	// the numeric model ID (see fetchStripchatV2API); fall back to the SSR
+	// model field for old page states.
 	streamName := cam.StreamName
+	if streamName == "" {
+		streamName = m.StreamName
+	}
 	if streamName == "" {
 		return info, internal.ErrChannelOffline
 	}

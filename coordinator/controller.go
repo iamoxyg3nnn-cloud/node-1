@@ -47,9 +47,12 @@ import (
 //     (balanceSite only relocates claimed/unassigned rows), so in-progress
 //     recordings are never lost.
 //
-//   - Dead-node housekeeping (reclaim) and offline-non-recording release run
-//     every cycle; ReleaseNodeOfflineChannels excludes status=recording, so a
-//     live node's in-progress recordings are never disturbed.
+//   - Dead-node housekeeping (reclaim) runs every cycle. Offline channels on
+//     a LIVE node are deliberately NOT released back to unassigned (operator
+//     directive — no channel is ever left unassigned; balanceSite keeps the
+//     whole pool assigned and an offline channel simply records when it goes
+//     live). Liveness is recomputed every cycle with throttled probes (see
+//     computeLiveness) so rebalanceLiveLoad can relieve live-load imbalance.
 //
 // Cold-start guard: the one-time assignment waits until ALL nodes are live
 // (offlineCount==0). A broken node can never block the fleet forever — after
@@ -378,6 +381,30 @@ func (c *Coordinator) runControllerCycle() {
 	// unpinned and handed to a second node just because its assignment-sync
 	// refresh lagged.
 	c.clearStaleRecordingLeases(all, now, protectedOwnerSet)
+
+	// ── Liveness recomputation (leader only; probes internally throttled) ──
+	// computeLiveness exists since the controller was written but was never
+	// called, so is_live/live_checked_at stayed at insert-time defaults
+	// (false/null) fleet-wide and rebalanceLiveLoad below could never move
+	// anything. Run it every cycle: actual network probes are throttled by
+	// the per-site caches inside computeLiveness (Chaturbate: one cached
+	// affiliate bulk call plus a 2-minute per-channel cache; Stripchat:
+	// SCStaleMin cache plus a per-cycle probe budget), definitive results
+	// only are written (flip-only PATCHes; recording rows are excluded from
+	// the dead set), and the fresh flags are merged into this cycle's
+	// snapshot so the live-aware rebalance sees them. Offline channels on
+	// live nodes are NOT released to unassigned — see the housekeeping note
+	// above; balanceSite keeps the whole pool assigned.
+	if len(all) > 0 {
+		liveCtx, liveCancel := context.WithTimeout(context.Background(), 50*time.Second)
+		liveNow := c.computeLiveness(liveCtx, cfg, all)
+		liveCancel()
+		for i := range all {
+			if live, ok := liveNow[keyOf(all[i])]; ok {
+				all[i].IsLive = live
+			}
+		}
+	}
 
 	// Do not let the repair check bypass the cold-start gate.  In particular, an
 	// early worker must not claim the entire unassigned pool merely because it
@@ -711,22 +738,84 @@ type scLiveResult struct {
 	known bool
 }
 
-// checkStripchatBatch checks many Stripchat models concurrently with a bounded
-// worker pool. Returns username -> result. A parse/HTTP failure yields
-// known=false so the caller preserves the prior flag.
+// scLiveEntry caches one definitive Stripchat liveness probe result.
+// Unknown/failed probes are never cached (they retry next cycle).
+type scLiveEntry struct {
+	live bool
+	at   time.Time
+}
+
+// scLivenessProbeBudget bounds how many stale Stripchat models the leader
+// probes in one controller cycle. The SCStaleMin cache spreads steady-state
+// probing across cycles; the budget additionally caps the cold-start scan
+// (every model stale after a restart) so one cycle cannot spend minutes
+// probing ~500 models two-requests-each before assignment runs. Models past
+// the budget keep their previous is_live flag and are probed next cycle.
+const scLivenessProbeBudget = 80
+
+// scProbeSelection splits the Stripchat pool into models to probe this cycle
+// (stale or never probed, oldest first, capped at budget) and models answered
+// from the fresh cache. Pure function — unit-tested.
+func scProbeSelection(chs []database.ChannelAssignment, cache map[string]scLiveEntry, now time.Time, ttl time.Duration, budget int) (probe []database.ChannelAssignment, cached map[string]scLiveResult) {
+	cached = make(map[string]scLiveResult)
+	var stale []database.ChannelAssignment
+	for _, ca := range chs {
+		if e, ok := cache[ca.Username]; ok && now.Sub(e.at) < ttl {
+			cached[ca.Username] = scLiveResult{live: e.live, known: true}
+			continue
+		}
+		stale = append(stale, ca)
+	}
+	sort.SliceStable(stale, func(i, j int) bool {
+		ei, iok := cache[stale[i].Username]
+		ej, jok := cache[stale[j].Username]
+		switch {
+		case iok != jok:
+			return !iok // never probed first
+		case iok && !ei.at.Equal(ej.at):
+			return ei.at.Before(ej.at) // oldest probe first
+		default:
+			return stale[i].Username < stale[j].Username
+		}
+	})
+	if budget >= 0 && len(stale) > budget {
+		stale = stale[:budget]
+	}
+	return stale, cached
+}
+
+// checkStripchatBatch checks the stale Stripchat models concurrently with a
+// bounded worker pool. Returns username -> result for every model it could
+// answer (fresh cache hits plus this cycle's probes). A parse/HTTP failure
+// yields no entry so the caller preserves the prior flag.
 func (c *Coordinator) checkStripchatBatch(ctx context.Context, cfg assignerConfig, chs []database.ChannelAssignment) map[string]scLiveResult {
-	out := make(map[string]scLiveResult, len(chs))
+	ttl := time.Duration(maxInt(1, cfg.SCStaleMin)) * time.Minute
+
+	c.scLiveMu.Lock()
+	if c.scLiveCache == nil {
+		c.scLiveCache = make(map[string]scLiveEntry)
+	}
+	probe, out := scProbeSelection(chs, c.scLiveCache, time.Now(), ttl, scLivenessProbeBudget)
+	c.scLiveMu.Unlock()
+
 	var mu sync.Mutex
 	sem := make(chan struct{}, maxInt(1, cfg.SCConcurrency))
 	var wg sync.WaitGroup
 
 	client := &http.Client{Timeout: time.Duration(maxInt(1, cfg.SCCheckTimeoutSec)) * time.Second}
 
-	for _, ca := range chs {
+	for _, ca := range probe {
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Add(1)
 		go func(u string) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return // cycle budget spent; model keeps its previous flag
+			}
 			defer func() { <-sem }()
 			live, known := fetchStripchatLive(client, u)
 			if known {
@@ -737,6 +826,16 @@ func (c *Coordinator) checkStripchatBatch(ctx context.Context, cfg assignerConfi
 		}(ca.Username)
 	}
 	wg.Wait()
+
+	// Cache definitive results only.
+	c.scLiveMu.Lock()
+	for _, ca := range probe {
+		if res, ok := out[ca.Username]; ok && res.known {
+			c.scLiveCache[ca.Username] = scLiveEntry{live: res.live, at: time.Now()}
+		}
+	}
+	c.scLiveMu.Unlock()
+
 	return out
 }
 

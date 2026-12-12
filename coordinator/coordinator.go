@@ -311,6 +311,13 @@ type Coordinator struct {
 	cbLiveCache map[string]cbLiveEntry
 	cbLiveMu    sync.Mutex
 
+	// scLiveCache caches per-model stripchat liveness probe results (keyed by
+	// username) so the leader only re-probes a model once per SCStaleMin
+	// instead of probing the whole stripchat pool every cycle. Guarded by
+	// scLiveMu. Only definitive (known) results are cached.
+	scLiveCache map[string]scLiveEntry
+	scLiveMu    sync.Mutex
+
 	// assignerCfg is the cached assignment tunables (loaded once from
 	// app_settings.key='assigner_config'). Guarded by assignerCfgMu.
 	assignerCfg   *assignerConfig
@@ -384,6 +391,7 @@ func New(client *database.Client, mgr ChannelManager) *Coordinator {
 		stopCh:          make(chan struct{}),
 		stuckPauseSeen:  make(map[string]int),
 		liveCheckMiss:   make(map[string]int),
+		scLiveCache:     make(map[string]scLiveEntry),
 		recordingMarked: make(map[recMarkKey]bool),
 	}
 }
